@@ -49,6 +49,7 @@ type GlobalOptions struct {
 	CpuProf                bool          // Enable CPU profiling
 	MemProf                bool          // Enable Memory profiling
 	MaxNestedPaths         int           // Sets the maximum allowed path-components on the destination registry
+	TargetRegistry         string        // mirror-to-disk only: the disk-to-mirror destination to write cluster resources for
 	StrictArchiving        bool          // If set, generates archives that are strictly less than `archiveSize`, failing for files that exceed that limit.
 	SinceString            string        // Sets the date since which all content mirrored after is included in the archive
 	Since                  time.Time     // Sets the date since which all content mirrored after is included in the archive
