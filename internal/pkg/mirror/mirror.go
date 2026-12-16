@@ -200,6 +200,10 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 		}
 	}
 
+	if opts.DigestFile == "" && alreadyMirrored(ctx, srcRef, destRef, destinationCtx, co, opts) {
+		return nil
+	}
+
 	//nolint:wrapcheck // context will be added by the calling function
 	return retry.IfNecessary(ctx, func() error {
 		manifestBytes, err := o.mc.CopyImage(ctx, policyContext, destRef, srcRef, co)
