@@ -144,6 +144,8 @@ func TestAlreadyMirrored(t *testing.T) {
 	opts := f.baseOpts
 	off := CopyOptions{}
 	artifacts := CopyOptions{SkipExisting: true, RemoveOciArtifacts: "all"}
+	cacheOpts := CopyOptions{SkipExisting: true, LocalStorageFQDN: "localhost:55000"}
+	cacheTag := func(d string) string { return strings.Replace(d, ":", "-", 1) }
 
 	tests := []struct {
 		name string
@@ -165,6 +167,12 @@ func TestAlreadyMirrored(t *testing.T) {
 		{"artifact removal changes the image", src(f.imgDgst), dst("dst/single:present"), all, &artifacts, false},
 		{"digests not preserved", src(f.imgDgst), dst("dst/single:present"), &copy.Options{ImageListSelection: copy.CopyAllImages}, &opts, false},
 		{"source by tag", ref("docker://quay.example/src/img:latest"), dst("dst/single:present"), all, &opts, false},
+		{"push from cache, present", ref("docker://localhost:55000/src/img:" + cacheTag(f.imgDgst)), dst("dst/single:present"), all, &cacheOpts, true},
+		{"push from cache, missing", ref("docker://localhost:55000/src/img:" + cacheTag(f.imgDgst)), dst("dst/single:absent"), all, &cacheOpts, false},
+		{"push from cache, list complete", ref("docker://localhost:55000/src/img:" + cacheTag(f.idxDgst)), dst("dst/multi:full"), all, &cacheOpts, true},
+		{"push from cache, list sparse", ref("docker://localhost:55000/src/img:" + cacheTag(f.sparse)), dst("dst/sparse:list"), all, &cacheOpts, false},
+		{"digest-like tag outside the cache", ref("docker://quay.example/src/img:" + cacheTag(f.imgDgst)), dst("dst/single:present"), all, &cacheOpts, false},
+		{"cache tag that isn't a digest", ref("docker://localhost:55000/src/img:v1"), dst("dst/single:present"), all, &cacheOpts, false},
 		{"destination not a registry", src(f.imgDgst), ref("oci:" + t.TempDir() + ":x"), all, &opts, false},
 	}
 	for _, tt := range tests {
