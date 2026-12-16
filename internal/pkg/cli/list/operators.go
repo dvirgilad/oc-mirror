@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -21,6 +22,7 @@ import (
 	"go.podman.io/image/v5/docker/reference"
 	"k8s.io/kubectl/pkg/util/templates"
 
+	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/manifest"
@@ -107,9 +109,15 @@ func NewListOperatorsCommand(log log.PluggableLoggerInterface, globalOpts *mirro
 
 func run(ctx context.Context, log log.PluggableLoggerInterface, opts *listOperatorsOptions) error {
 	var catalog model.Model
+	var summaries []packageSummary
 	if !opts.catalogs {
 		var err error
-		catalog, err = downloadCatalog(ctx, log, opts.catalog, *opts.globalOpts)
+		if len(opts.operator) > 0 {
+			// Only the requested package is needed: skip decoding the rest of the catalog.
+			catalog, err = downloadCatalog(ctx, log, opts.catalog, *opts.globalOpts, opts.operator)
+		} else {
+			summaries, err = loadPackageSummaries(ctx, log, opts.catalog, *opts.globalOpts)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to load catalog: %w", err)
 		}
@@ -136,7 +144,7 @@ func run(ctx context.Context, log log.PluggableLoggerInterface, opts *listOperat
 		}
 		err = listChannels(tw, pkg)
 	case len(opts.catalog) > 0:
-		err = listOperators(tw, catalog)
+		printPackageSummaries(tw, summaries)
 	case len(opts.version) > 0:
 		err = listCatalogsForVersion(ctx, log, tw, opts.version, *opts.globalOpts)
 	}
@@ -145,7 +153,31 @@ func run(ctx context.Context, log log.PluggableLoggerInterface, opts *listOperat
 	return err
 }
 
-func downloadCatalog(ctx context.Context, log log.PluggableLoggerInterface, catalog string, opts mirror.CopyOptions) (model.Model, error) {
+func downloadCatalog(ctx context.Context, log log.PluggableLoggerInterface, catalog string, opts mirror.CopyOptions, packages ...string) (model.Model, error) {
+	var m model.Model
+	err := withCatalogConfigs(ctx, log, catalog, opts, func(handler operator.CatalogHandler, dcPath, _ string) error {
+		var dc *declcfg.DeclarativeConfig
+		var err error
+		if len(packages) > 0 {
+			dc, err = operator.LoadPackagesFS(ctx, os.DirFS(dcPath), packages)
+		} else {
+			dc, err = handler.GetDeclarativeConfig(ctx, dcPath)
+		}
+		if err != nil {
+			return err
+		}
+		m, err = declcfg.ConvertToModel(*dc)
+		if err != nil {
+			return fmt.Errorf("failed to load catalog model: %w", err)
+		}
+		return nil
+	})
+	return m, err
+}
+
+// withCatalogConfigs makes the catalog's file-based configs available on disk and
+// calls fn with their path and the cache entry dir ("" when not cached).
+func withCatalogConfigs(ctx context.Context, log log.PluggableLoggerInterface, catalog string, opts mirror.CopyOptions, fn func(handler operator.CatalogHandler, dcPath, entryDir string) error) error {
 	handler := operator.CatalogHandler{
 		Log:      log,
 		Mirror:   mirror.New(mirror.NewMirrorCopy(), nil),
@@ -155,36 +187,218 @@ func downloadCatalog(ctx context.Context, log log.PluggableLoggerInterface, cata
 	// CLID-27 ensure we pick up oci:// (on disk) catalogs
 	imgSpec, err := image.ParseRef(catalog)
 	if err != nil {
-		return nil, err
+		return err
+	}
+
+	dcPath, entryDir, cleanup, err := extractCatalog(ctx, log, handler, imgSpec, catalog, opts)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	log.Debug("catalog extracted to %s", dcPath)
+	return fn(handler, dcPath, entryDir)
+}
+
+// packageSummary is one row of `list operators --catalog`.
+type packageSummary struct {
+	Name           string `json:"name"`
+	DisplayName    string `json:"displayName"`
+	DefaultChannel string `json:"defaultChannel"`
+}
+
+// packageSummariesFile caches the package list of a catalog cache entry, so
+// listing a cached catalog's packages needs no catalog decoding at all.
+const packageSummariesFile = ".packages.json"
+
+func loadPackageSummaries(ctx context.Context, log log.PluggableLoggerInterface, catalog string, opts mirror.CopyOptions) ([]packageSummary, error) {
+	var summaries []packageSummary
+	err := withCatalogConfigs(ctx, log, catalog, opts, func(handler operator.CatalogHandler, dcPath, entryDir string) error {
+		if entryDir != "" {
+			if data, err := os.ReadFile(filepath.Join(entryDir, packageSummariesFile)); err == nil {
+				if err := json.Unmarshal(data, &summaries); err == nil {
+					log.Debug("using cached package list")
+					return nil
+				}
+			}
+		}
+		dc, err := handler.GetDeclarativeConfig(ctx, dcPath)
+		if err != nil {
+			return err
+		}
+		m, err := declcfg.ConvertToModel(*dc)
+		if err != nil {
+			return fmt.Errorf("failed to load catalog model: %w", err)
+		}
+		summaries = summarizePackages(m)
+		if entryDir != "" {
+			if data, err := json.Marshal(summaries); err == nil {
+				// Best effort: a failed write only means the next listing decodes again.
+				tmp := filepath.Join(entryDir, packageSummariesFile+".tmp")
+				if os.WriteFile(tmp, data, 0o644) == nil {
+					_ = os.Rename(tmp, filepath.Join(entryDir, packageSummariesFile))
+				}
+			}
+		}
+		return nil
+	})
+	return summaries, err
+}
+
+func summarizePackages(catalogModel model.Model) []packageSummary {
+	summaries := make([]packageSummary, 0, len(catalogModel))
+	for _, name := range slices.Sorted(maps.Keys(catalogModel)) {
+		op := catalogModel[name]
+		defChannelName := ""
+		if op.DefaultChannel != nil {
+			defChannelName = op.DefaultChannel.Name
+		}
+		summaries = append(summaries, packageSummary{Name: op.Name, DisplayName: getDisplayName(op), DefaultChannel: defChannelName})
+	}
+	return summaries
+}
+
+func printPackageSummaries(w io.Writer, summaries []packageSummary) {
+	fmt.Fprintln(w, "NAME\tDISPLAY NAME\tDEFAULT CHANNEL")
+	for _, s := range summaries {
+		fmt.Fprintf(w, "%s\t%s\t%s\n", s.Name, s.DisplayName, s.DefaultChannel)
+	}
+}
+
+// extractCatalog returns the directory holding the catalog's file-based configs.
+//
+// Registry catalogs are cached under <cache-dir>/.oc-mirror/catalogs/<name>/<digest>,
+// so later searches of the same catalog digest only resolve the tag and skip both
+// the download and the extraction. A cache entry counts only once its marker file
+// exists; entries are built in a temporary directory and renamed into place, so an
+// interrupted or concurrent run never leaves a partial entry behind.
+// On-disk (oci://) catalogs are extracted to a temporary directory as before.
+func extractCatalog(ctx context.Context, log log.PluggableLoggerInterface, handler operator.CatalogHandler, imgSpec image.ImageSpec, catalog string, opts mirror.CopyOptions) (string, string, func(), error) {
+	noop := func() {}
+
+	cacheDir := ""
+	if imgSpec.Transport != consts.OciProtocol {
+		dir, err := catalogCacheDir(ctx, handler, imgSpec, opts)
+		if err != nil {
+			// The cache is an optimisation: fall back to a one-off extraction.
+			log.Debug("catalog cache unavailable, extracting to a temporary directory: %v", err)
+		} else {
+			cacheDir = dir
+		}
+	}
+
+	if cacheDir != "" {
+		if dcPath, ok := cachedCatalogConfigs(cacheDir); ok {
+			log.Debug("using cached catalog %s", cacheDir)
+			return dcPath, cacheDir, noop, nil
+		}
+		parent := filepath.Dir(cacheDir)
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return "", "", noop, fmt.Errorf("failed to create catalog cache dir: %w", err)
+		}
+		tmp, err := os.MkdirTemp(parent, ".tmp-")
+		if err != nil {
+			return "", "", noop, fmt.Errorf("failed to create catalog extraction dir: %w", err)
+		}
+		dcPath, err := extractCatalogTo(ctx, handler, imgSpec, catalog, tmp, opts)
+		if err != nil {
+			os.RemoveAll(tmp)
+			return "", "", noop, err
+		}
+		// Only the configs are needed once extracted: drop the image copy to save space.
+		os.RemoveAll(filepath.Join(tmp, catalogImageDir))
+		rel, err := filepath.Rel(tmp, dcPath)
+		if err != nil {
+			os.RemoveAll(tmp)
+			return "", "", noop, err
+		}
+		if err := os.WriteFile(filepath.Join(tmp, catalogCacheMarker), []byte(rel), 0o644); err != nil {
+			os.RemoveAll(tmp)
+			return "", "", noop, err
+		}
+		os.RemoveAll(cacheDir) // drop any incomplete entry
+		if err := os.Rename(tmp, cacheDir); err != nil {
+			// Another run may have finished first; use our copy for this run.
+			if dcPath, ok := cachedCatalogConfigs(cacheDir); ok {
+				os.RemoveAll(tmp)
+				return dcPath, cacheDir, noop, nil
+			}
+			return dcPath, "", func() { os.RemoveAll(tmp) }, nil
+		}
+		return filepath.Join(cacheDir, rel), cacheDir, noop, nil
 	}
 
 	indexDir, err := os.MkdirTemp("", "oc-mirror-list-")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create catalog extraction dir: %w", err)
+		return "", "", noop, fmt.Errorf("failed to create catalog extraction dir: %w", err)
 	}
-	defer os.RemoveAll(indexDir)
+	cleanup := func() { os.RemoveAll(indexDir) }
+	dcPath, err := extractCatalogTo(ctx, handler, imgSpec, catalog, indexDir, opts)
+	if err != nil {
+		cleanup()
+		return "", "", noop, err
+	}
+	return dcPath, "", cleanup, nil
+}
 
+func extractCatalogTo(ctx context.Context, handler operator.CatalogHandler, imgSpec image.ImageSpec, catalog, indexDir string, opts mirror.CopyOptions) (string, error) {
 	if err := handler.EnsureCatalogInOCIFormat(ctx, imgSpec, catalog, indexDir, opts); err != nil {
-		return nil, err
+		return "", err
 	}
+	return handler.ExtractOCIConfigLayers(imgSpec, indexDir)
+}
 
-	dcPath, err := handler.ExtractOCIConfigLayers(imgSpec, indexDir)
+// catalogCacheMarker is written last into a catalog cache entry. It holds the
+// configs path relative to the entry.
+const catalogCacheMarker = ".complete"
+
+// catalogImageDir is where CatalogHandler copies the catalog image inside an index dir.
+const catalogImageDir = "catalog-image"
+
+func cachedCatalogConfigs(cacheDir string) (string, bool) {
+	rel, err := os.ReadFile(filepath.Join(cacheDir, catalogCacheMarker))
+	if err != nil || len(rel) == 0 {
+		return "", false
+	}
+	dcPath := filepath.Join(cacheDir, string(rel))
+	if info, err := os.Stat(dcPath); err != nil || !info.IsDir() {
+		return "", false
+	}
+	return dcPath, true
+}
+
+// catalogCacheDir resolves the catalog's manifest digest (a single manifest
+// request) and returns its cache entry directory.
+func catalogCacheDir(ctx context.Context, handler operator.CatalogHandler, imgSpec image.ImageSpec, opts mirror.CopyOptions) (string, error) {
+	base, err := cacheBaseDir(opts)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	log.Debug("catalog extracted to %s", dcPath)
-
-	dc, err := handler.GetDeclarativeConfig(ctx, dcPath)
-	if err != nil {
-		return nil, err
+	digest := imgSpec.Digest
+	if !imgSpec.IsImageByDigestOnly() {
+		sysCtx, err := opts.SrcImage.NewSystemContext()
+		if err != nil {
+			return "", err
+		}
+		digest, err = handler.Manifest.ImageDigest(ctx, sysCtx, imgSpec.ReferenceWithTransport)
+		if err != nil {
+			return "", err
+		}
 	}
-
-	m, err := declcfg.ConvertToModel(*dc)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load catalog model: %w", err)
+	if digest == "" {
+		return "", errors.New("catalog digest is empty")
 	}
+	return filepath.Join(base, ".oc-mirror", "catalogs", imgSpec.ComponentName(), digest), nil
+}
 
-	return m, nil
+// cacheBaseDir follows the executor's rules: --cache-dir, then OC_MIRROR_CACHE, then $HOME.
+func cacheBaseDir(opts mirror.CopyOptions) (string, error) {
+	if opts.Global != nil && opts.Global.CacheDir != "" {
+		return opts.Global.CacheDir, nil
+	}
+	if dir := os.Getenv("OC_MIRROR_CACHE"); dir != "" {
+		return dir, nil
+	}
+	return os.UserHomeDir()
 }
 
 func listBundles(w io.Writer, channel *model.Channel) error {
@@ -219,16 +433,7 @@ func listChannels(w io.Writer, pkg *model.Package) error {
 }
 
 func listOperators(w io.Writer, catalogModel model.Model) error {
-	fmt.Fprintln(w, "NAME\tDISPLAY NAME\tDEFAULT CHANNEL")
-	for _, name := range slices.Sorted(maps.Keys(catalogModel)) {
-		op := catalogModel[name]
-		defChannelName := ""
-		if op.DefaultChannel != nil {
-			defChannelName = op.DefaultChannel.Name
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", op.Name, getDisplayName(op), defChannelName)
-	}
-
+	printPackageSummaries(w, summarizePackages(catalogModel))
 	return nil
 }
 
