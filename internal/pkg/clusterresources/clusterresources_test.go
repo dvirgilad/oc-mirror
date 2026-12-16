@@ -1,6 +1,7 @@
 package clusterresources
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1799,4 +1800,36 @@ func TestGenerateSignatureConfigMap(t *testing.T) {
 			assert.Equal(t, bdYaml, 1200)
 		}
 	})
+}
+
+// TestIDMS_ITMSGeneratorIsStable checks that the same images always give byte-identical
+// files, so they can be kept in git or applied by GitOps without spurious changes.
+func TestIDMS_ITMSGeneratorIsStable(t *testing.T) {
+	log := clog.New("error")
+	images := append(append(append([]v2alpha1.CopyImageSchema{}, imageListMixed...), imageListRelease...), imageListDigestsOnly...)
+	generate := func() map[string][]byte {
+		t.Helper()
+		workingDir := filepath.Join(t.TempDir(), "working-dir")
+		cr := &ClusterResourcesGenerator{Log: log, WorkingDir: workingDir, LocalStorageFQDN: "localhost:55000"}
+		if err := cr.IDMS_ITMSGenerator(images, false); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string][]byte{}
+		for _, name := range []string{idmsFileName, itmsFileName} {
+			b, err := os.ReadFile(filepath.Join(workingDir, clusterResourcesDir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[name] = b
+		}
+		return out
+	}
+	first := generate()
+	for i := 0; i < 20; i++ {
+		for name, b := range generate() {
+			if !bytes.Equal(first[name], b) {
+				t.Fatalf("%s differs between runs:\n%s\n---\n%s", name, first[name], b)
+			}
+		}
+	}
 }
