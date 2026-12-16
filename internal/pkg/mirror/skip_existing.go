@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 
 	"github.com/opencontainers/go-digest"
 	"go.podman.io/image/v5/copy"
@@ -26,7 +27,10 @@ func alreadyMirrored(ctx context.Context, srcRef, destRef types.ImageReference, 
 	if !canSkipExisting(srcRef, destRef, co, opts) {
 		return false
 	}
-	want := srcRef.DockerReference().(reference.Canonical).Digest()
+	want, ok := sourceDigest(srcRef, opts)
+	if !ok {
+		return false
+	}
 	ok, err := destinationHasImage(ctx, destRef, destCtx, want, co)
 	if err != nil {
 		return false
@@ -45,10 +49,38 @@ func canSkipExisting(srcRef, destRef types.ImageReference, co *copy.Options, opt
 	if srcRef.Transport().Name() != docker.Transport.Name() || destRef.Transport().Name() != docker.Transport.Name() {
 		return false
 	}
-	if _, ok := srcRef.DockerReference().(reference.Canonical); !ok {
-		return false
+	_, ok := sourceDigest(srcRef, opts)
+	return ok
+}
+
+// cacheDigestTag is how oc-mirror's local cache tags an image it stored by digest
+// (image.ImageSpec.CacheTag): the digest with ':' replaced by '-'.
+var cacheDigestTag = regexp.MustCompile(`^sha256-([0-9a-f]{64})$`)
+
+// sourceDigest returns the manifest digest the source reference pins: its digest, or,
+// for an image in oc-mirror's own cache (the source of disk-to-mirror pushes), the digest
+// its cache tag encodes. Copies into the cache preserve digests, so the two match.
+func sourceDigest(srcRef types.ImageReference, opts *CopyOptions) (digest.Digest, bool) {
+	named := srcRef.DockerReference()
+	if named == nil {
+		return "", false
 	}
-	return true
+	if c, ok := named.(reference.Canonical); ok {
+		return c.Digest(), true
+	}
+	if opts.LocalStorageFQDN == "" || reference.Domain(named) != opts.LocalStorageFQDN {
+		return "", false
+	}
+	tagged, ok := named.(reference.Tagged)
+	if !ok {
+		return "", false
+	}
+	m := cacheDigestTag.FindStringSubmatch(tagged.Tag())
+	if m == nil {
+		return "", false
+	}
+	d := digest.NewDigestFromEncoded(digest.SHA256, m[1])
+	return d, d.Validate() == nil
 }
 
 var errInstanceMissing = errors.New("list instance missing at destination")
