@@ -263,6 +263,7 @@ func NewMirrorCmd(log clog.PluggableLoggerInterface) *cobra.Command {
 	cmd.PersistentFlags().BoolVar(&opts.Global.V2, "v2", false, "Redirect the flow to oc-mirror v2")
 	cmd.PersistentFlags().UintVar(&opts.ParallelLayerImages, "parallel-layers", maxParallelLayerDownloads, "Indicates the number of image layers mirrored in parallel")
 	cmd.PersistentFlags().UintVar(&opts.ParallelImages, "parallel-images", maxParallelImageDownloads, "Indicates the number of images mirrored in parallel")
+	cmd.PersistentFlags().BoolVar(&opts.SkipExisting, "skip-existing", true, "Skip copying images pinned by digest that the destination already holds, instead of re-checking each one against the source")
 	cmd.PersistentFlags().BoolVar(&opts.Global.CpuProf, "cpu-prof", false, "Enable CPU profiling")
 	cmd.PersistentFlags().BoolVar(&opts.Global.MemProf, "mem-prof", false, "Enable Memory profiling")
 	cmd.PersistentFlags().StringVar(&opts.Global.RegistriesDirPath, "registries.d", "", "use registry configuration files in `DIR` (e.g. for container signature storage)")
@@ -282,6 +283,7 @@ func NewMirrorCmd(log clog.PluggableLoggerInterface) *cobra.Command {
 	cmd.Flags().DurationVar(&opts.Global.CommandTimeout, "image-timeout", 10*time.Minute, "Timeout for mirroring an image")
 	cmd.Flags().BoolVar(&opts.Global.SecurePolicy, "secure-policy", false, "If set, will enable signature verification (secure policy for signature verification)")
 	cmd.Flags().IntVar(&opts.Global.MaxNestedPaths, "max-nested-paths", 0, "Number of nested paths, for destination registries that limit nested paths")
+	cmd.Flags().StringVar(&opts.Global.TargetRegistry, "target-registry", "", "Mirror to disk only: the registry you will push to later (docker://host[:port][/path]). The IDMS, ITMS and CatalogSource files for it are written now, without contacting it")
 	cmd.Flags().BoolVar(&opts.Global.StrictArchiving, "strict-archive", false, "If set, generates archives that are strictly less than archiveSize (set in the imageSetConfig). Mirroring will exit in error if a file being archived exceed archiveSize(GB)")
 	cmd.Flags().StringVar(&opts.RootlessStoragePath, "rootless-storage-path", "", "Override the default container rootless storage path (usually in etc/containers/storage.conf)")
 	cmd.Flags().BoolVar(&opts.RemoveSignatures, "remove-signatures", false, "Do not copy image signature")
@@ -421,6 +423,9 @@ func (o *ExecutorSchema) Validate(dest []string) error { //nolint:cyclop // pre-
 		if _, err := time.Parse(time.DateOnly, o.Opts.Global.SinceString); err != nil {
 			return fmt.Errorf("--since flag needs to be in format yyyy-MM-dd")
 		}
+	}
+	if err := validateTargetRegistry(o.Opts.Global.TargetRegistry, dest[0]); err != nil {
+		return err
 	}
 	if o.Opts.IsDryRunManifestLists && o.Opts.IsDryRun {
 		return fmt.Errorf("--dry-run and --dry-run-manifest-lists cannot be used together")
@@ -953,6 +958,12 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 
 	if batchError != nil {
 		return batchError
+	}
+
+	if o.Opts.Global.TargetRegistry != "" {
+		if err := o.generateClusterResourcesForTarget(copiedSchema.AllImages); err != nil {
+			return err
+		}
 	}
 
 	o.createConfigsWithPinnedCatalogs()
