@@ -1,7 +1,6 @@
 package release
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -772,14 +771,7 @@ func preparePathComponents(imgSpec image.ImageSpec, imgType v2alpha1.ImageType, 
 // destination registry. The cache always keeps the default paths so that archives do not
 // depend on these settings.
 func (o LocalStorageCollector) destinationPathComponents(imgSpec image.ImageSpec, imgType v2alpha1.ImageType, imgName string) string {
-	defaultPath := preparePathComponents(imgSpec, imgType, imgName)
-	if imgType == v2alpha1.TypeOCPRelease {
-		return cmp.Or(o.Config.Mirror.Platform.TargetImageRepo, defaultPath)
-	}
-	if imgType == v2alpha1.TypeOCPReleaseContent {
-		return cmp.Or(o.Config.Mirror.Platform.TargetComponentRepo, defaultPath)
-	}
-	return defaultPath
+	return DestinationRepository(o.Config.Mirror.Platform, imgType, preparePathComponents(imgSpec, imgType, imgName))
 }
 
 func prepareTag(imgSpec image.ImageSpec, imgType v2alpha1.ImageType, releaseTag, imgName string) string {

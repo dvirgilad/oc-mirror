@@ -599,6 +599,9 @@ func (o *ExecutorSchema) Complete(args []string) error {
 	if err := release.ValidatePlatformDestination(o.Config.Mirror.Platform, *o.Opts); err != nil {
 		return err
 	}
+	if err := o.validateTargetPlatform(); err != nil {
+		return err
+	}
 
 	err = o.setupWorkingDir()
 	if err != nil {
@@ -960,12 +963,6 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 		return batchError
 	}
 
-	if o.Opts.Global.TargetRegistry != "" {
-		if err := o.generateClusterResourcesForTarget(copiedSchema.AllImages); err != nil {
-			return err
-		}
-	}
-
 	o.createConfigsWithPinnedCatalogs()
 
 	if err := version.WriteVersionMetadata(o.Opts.Global.WorkingDir, version.Get()); err != nil {
@@ -984,9 +981,12 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 	o.Log.Info(emoji.Package + " Preparing the tarball archive...")
 	// The registry is stopped via callback once BuildArchive no longer needs it (see
 	// BuildArchive's doc comment), and before it archives working-dir/logs/registry-*.log.
-	return o.MirrorArchiver.BuildArchive(cmd.Context(), copiedSchema, func() {
+	if err := o.MirrorArchiver.BuildArchive(cmd.Context(), copiedSchema, func() {
 		o.stopLocalRegistry(cmd.Context())
-	})
+	}); err != nil {
+		return err
+	}
+	return o.generateClusterResourcesForTarget(copiedSchema.AllImages)
 }
 
 // RunMirrorToMirror - execute the mirror to mirror functionality

@@ -1,6 +1,7 @@
 package release
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -18,6 +19,19 @@ func platformTargetRepositories(platform v2alpha1.Platform) []targetRepository {
 	return []targetRepository{
 		{"targetImageRepo", platform.TargetImageRepo},
 		{"targetComponentRepo", platform.TargetComponentRepo},
+	}
+}
+
+// DestinationRepository returns the repository that images of imgType get in the destination
+// registry: the platform's override when there is one, otherwise defaultRepo.
+func DestinationRepository(platform v2alpha1.Platform, imgType v2alpha1.ImageType, defaultRepo string) string {
+	switch imgType { //nolint:exhaustive // only these types can be overridden
+	case v2alpha1.TypeOCPRelease:
+		return cmp.Or(platform.TargetImageRepo, defaultRepo)
+	case v2alpha1.TypeOCPReleaseContent:
+		return cmp.Or(platform.TargetComponentRepo, defaultRepo)
+	default:
+		return defaultRepo
 	}
 }
 

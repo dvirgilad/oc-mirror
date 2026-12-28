@@ -9,6 +9,9 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/emoji"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/mirror"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/operator"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/release"
 )
 
 // validateTargetRegistry checks --target-registry: it only applies to mirror to disk,
@@ -33,42 +36,76 @@ func validateTargetRegistry(target, dest string) error {
 	return nil
 }
 
+// validateTargetPlatform makes the checks on the platform's target repositories that disk to
+// mirror makes for its destination, for --target-registry.
+func (o *ExecutorSchema) validateTargetPlatform() error {
+	if o.Opts.Global.TargetRegistry == "" {
+		return nil
+	}
+	opts := *o.Opts
+	opts.Mode = mirror.DiskToMirror
+	opts.Destination = strings.TrimRight(o.Opts.Global.TargetRegistry, "/")
+	if err := release.ValidatePlatformDestination(o.Config.Mirror.Platform, opts); err != nil {
+		return fmt.Errorf("--target-registry: %w", err)
+	}
+	return nil
+}
+
 // retargetImages rewrites the destinations of images mirrored to the local cache to the
-// destinations disk to mirror gives them when pushing to target. Both keep the source
-// path under the registry (or under target's path), so only the prefix changes.
+// destinations disk to mirror gives them when pushing to --target-registry. The cache keeps
+// the source paths, so besides the registry only these change:
+//   - releases and their components go to the platform's target repositories, if set
+//   - a filtered catalog pinned by digest is tagged with the digest of the filtered image
+//   - --max-nested-paths is applied
+//
 // Images that were not mirrored to the cache are left out and returned in skipped.
 // The rebuilt catalog's own cache entry (source and destination both in the cache) is
 // left out too: disk to mirror pushes the rebuilt catalog under the catalog's own
 // destination, so that entry already stands for it.
-func retargetImages(images []v2alpha1.CopyImageSchema, localStorageFQDN, target string, maxNestedPaths int) (out []v2alpha1.CopyImageSchema, skipped []string, err error) {
-	cachePrefix := consts.DockerProtocol + localStorageFQDN + "/"
-	targetPrefix := consts.DockerProtocol + strings.Trim(strings.TrimPrefix(target, consts.DockerProtocol), "/") + "/"
-	out = make([]v2alpha1.CopyImageSchema, 0, len(images))
+func (o *ExecutorSchema) retargetImages(images []v2alpha1.CopyImageSchema) (out []v2alpha1.CopyImageSchema, skipped []string, err error) {
+	cachePrefix := consts.DockerProtocol + o.Opts.LocalStorageFQDN + "/"
+	targetPrefix := consts.DockerProtocol + strings.Trim(strings.TrimPrefix(o.Opts.Global.TargetRegistry, consts.DockerProtocol), "/") + "/"
+	schema := v2alpha1.CollectorSchema{AllImages: make([]v2alpha1.CopyImageSchema, 0, len(images))}
 	for _, img := range images {
 		if img.Type == v2alpha1.TypeOperatorCatalog && img.Source == img.Destination {
 			continue
 		}
-		if !strings.HasPrefix(img.Destination, cachePrefix) {
+		cached, ok := strings.CutPrefix(img.Destination, cachePrefix)
+		if !ok {
 			skipped = append(skipped, img.Destination)
 			continue
 		}
-		img.Destination = targetPrefix + strings.TrimPrefix(img.Destination, cachePrefix)
-		out = append(out, img)
+		repo, tag, _ := strings.Cut(cached, ":")
+		img.Destination = targetPrefix + release.DestinationRepository(o.Config.Mirror.Platform, img.Type, repo) + ":" + tag
+		schema.AllImages = append(schema.AllImages, img)
 	}
-	if maxNestedPaths > 0 {
-		out, err = withMaxNestedPaths(out, maxNestedPaths)
+	operator.TagRebuiltCatalogByDigestOnly(&schema, o.Opts.LocalStorageFQDN, o.Opts.Global.WorkingDir)
+	out = schema.AllImages
+	if o.Opts.Global.MaxNestedPaths > 0 {
+		if out, err = withMaxNestedPaths(out, o.Opts.Global.MaxNestedPaths); err != nil {
+			return nil, nil, err
+		}
 	}
-	return out, skipped, err
+	if err := release.ValidatePlatformImageDestinations(o.Config.Mirror.Platform, out); err != nil {
+		return nil, nil, fmt.Errorf("--target-registry: %w", err)
+	}
+	return out, skipped, nil
 }
 
 // generateClusterResourcesForTarget writes, during mirror to disk, the IDMS, ITMS,
 // CatalogSource and ClusterCatalog files that disk to mirror would write for
 // --target-registry, so they can be reviewed and committed before the push.
+//
+// It must run after the archive is built: the archive includes the working-dir, and disk to
+// mirror would leave these files next to the ones it generates for its own destination.
 func (o *ExecutorSchema) generateClusterResourcesForTarget(images []v2alpha1.CopyImageSchema) error {
+	if o.Opts.Global.TargetRegistry == "" {
+		return nil
+	}
 	if o.ClusterResources == nil {
 		return fmt.Errorf("cluster resources generator is not initialized")
 	}
-	retargeted, skipped, err := retargetImages(images, o.Opts.LocalStorageFQDN, o.Opts.Global.TargetRegistry, o.Opts.Global.MaxNestedPaths)
+	retargeted, skipped, err := o.retargetImages(images)
 	if err != nil {
 		return err
 	}
