@@ -264,80 +264,96 @@ func printPackageSummaries(w io.Writer, summaries []packageSummary) {
 	}
 }
 
-// extractCatalog returns the directory holding the catalog's file-based configs.
+// extractCatalog returns the directory holding the catalog's file-based configs, its cache
+// entry directory ("" when not cached) and a function that removes temporary files.
 //
 // Registry catalogs are cached under <cache-dir>/.oc-mirror/catalogs/<name>/<digest>,
 // so later searches of the same catalog digest only resolve the tag and skip both
-// the download and the extraction. A cache entry counts only once its marker file
-// exists; entries are built in a temporary directory and renamed into place, so an
-// interrupted or concurrent run never leaves a partial entry behind.
-// On-disk (oci://) catalogs are extracted to a temporary directory as before.
+// the download and the extraction. The cache is an optimisation: when it can't be used, the
+// catalog is extracted to a temporary directory, as on-disk (oci://) catalogs always are.
 func extractCatalog(ctx context.Context, log log.PluggableLoggerInterface, handler operator.CatalogHandler, imgSpec image.ImageSpec, catalog string, opts mirror.CopyOptions) (string, string, func(), error) {
-	noop := func() {}
-
-	cacheDir := ""
 	if imgSpec.Transport != consts.OciProtocol {
-		dir, err := catalogCacheDir(ctx, handler, imgSpec, opts)
-		if err != nil {
-			// The cache is an optimisation: fall back to a one-off extraction.
-			log.Debug("catalog cache unavailable, extracting to a temporary directory: %v", err)
-		} else {
-			cacheDir = dir
-		}
-	}
-
-	if cacheDir != "" {
-		if dcPath, ok := cachedCatalogConfigs(cacheDir); ok {
-			log.Debug("using cached catalog %s", cacheDir)
-			return dcPath, cacheDir, noop, nil
-		}
-		parent := filepath.Dir(cacheDir)
-		if err := os.MkdirAll(parent, 0o755); err != nil {
-			return "", "", noop, fmt.Errorf("failed to create catalog cache dir: %w", err)
-		}
-		tmp, err := os.MkdirTemp(parent, ".tmp-")
-		if err != nil {
-			return "", "", noop, fmt.Errorf("failed to create catalog extraction dir: %w", err)
-		}
-		dcPath, err := extractCatalogTo(ctx, handler, imgSpec, catalog, tmp, opts)
-		if err != nil {
-			os.RemoveAll(tmp)
-			return "", "", noop, err
-		}
-		// Only the configs are needed once extracted: drop the image copy to save space.
-		os.RemoveAll(filepath.Join(tmp, catalogImageDir))
-		rel, err := filepath.Rel(tmp, dcPath)
-		if err != nil {
-			os.RemoveAll(tmp)
-			return "", "", noop, err
-		}
-		if err := os.WriteFile(filepath.Join(tmp, catalogCacheMarker), []byte(rel), 0o644); err != nil {
-			os.RemoveAll(tmp)
-			return "", "", noop, err
-		}
-		os.RemoveAll(cacheDir) // drop any incomplete entry
-		if err := os.Rename(tmp, cacheDir); err != nil {
-			// Another run may have finished first; use our copy for this run.
+		cacheDir, err := catalogCacheDir(ctx, handler, imgSpec, opts)
+		if err == nil {
 			if dcPath, ok := cachedCatalogConfigs(cacheDir); ok {
-				os.RemoveAll(tmp)
-				return dcPath, cacheDir, noop, nil
+				log.Debug("using cached catalog %s", cacheDir)
+				return dcPath, cacheDir, func() {}, nil
 			}
-			return dcPath, "", func() { os.RemoveAll(tmp) }, nil
+			var tmp string
+			if tmp, err = newCatalogCacheEntry(cacheDir); err == nil {
+				return extractCatalogToCache(ctx, log, handler, imgSpec, catalog, tmp, cacheDir, opts)
+			}
 		}
-		return filepath.Join(cacheDir, rel), cacheDir, noop, nil
+		log.Debug("catalog cache unavailable, extracting to a temporary directory: %v", err)
 	}
 
 	indexDir, err := os.MkdirTemp("", "oc-mirror-list-")
 	if err != nil {
-		return "", "", noop, fmt.Errorf("failed to create catalog extraction dir: %w", err)
+		return "", "", nil, fmt.Errorf("failed to create catalog extraction dir: %w", err)
 	}
 	cleanup := func() { os.RemoveAll(indexDir) }
 	dcPath, err := extractCatalogTo(ctx, handler, imgSpec, catalog, indexDir, opts)
 	if err != nil {
 		cleanup()
-		return "", "", noop, err
+		return "", "", nil, err
 	}
 	return dcPath, "", cleanup, nil
+}
+
+// newCatalogCacheEntry creates the temporary directory in which the entry cacheDir is built.
+func newCatalogCacheEntry(cacheDir string) (string, error) {
+	parent := filepath.Dir(cacheDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return "", fmt.Errorf("failed to create catalog cache dir: %w", err)
+	}
+	tmp, err := os.MkdirTemp(parent, ".tmp-")
+	if err != nil {
+		return "", fmt.Errorf("failed to create catalog extraction dir: %w", err)
+	}
+	return tmp, nil
+}
+
+// extractCatalogToCache extracts the catalog to tmp and turns it into the entry cacheDir.
+//
+// An entry counts only once its marker file exists, and is renamed into place, so an
+// interrupted or concurrent run never leaves a partial entry behind. If that fails, this run
+// still uses tmp.
+func extractCatalogToCache(ctx context.Context, log log.PluggableLoggerInterface, handler operator.CatalogHandler, imgSpec image.ImageSpec, catalog, tmp, cacheDir string, opts mirror.CopyOptions) (string, string, func(), error) {
+	cleanup := func() { os.RemoveAll(tmp) }
+	dcPath, err := extractCatalogTo(ctx, handler, imgSpec, catalog, tmp, opts)
+	if err != nil {
+		cleanup()
+		return "", "", nil, err
+	}
+	// Only the configs are needed once extracted: drop the image copy to save space.
+	os.RemoveAll(filepath.Join(tmp, catalogImageDir))
+	if err := commitCatalogCacheEntry(tmp, dcPath, cacheDir); err != nil {
+		log.Debug("catalog not cached: %v", err)
+		return dcPath, "", cleanup, nil
+	}
+	cached, ok := cachedCatalogConfigs(cacheDir)
+	if !ok {
+		return "", "", nil, fmt.Errorf("catalog cache entry %s is not readable", cacheDir)
+	}
+	return cached, cacheDir, func() {}, nil
+}
+
+func commitCatalogCacheEntry(tmp, dcPath, cacheDir string) error {
+	rel, err := filepath.Rel(tmp, dcPath)
+	if err != nil {
+		return fmt.Errorf("locate catalog configs: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, catalogCacheMarker), []byte(rel), 0o600); err != nil {
+		return fmt.Errorf("write catalog cache marker: %w", err)
+	}
+	// Drop an incomplete entry, but not one that another run completed meanwhile.
+	if _, ok := cachedCatalogConfigs(cacheDir); !ok {
+		os.RemoveAll(cacheDir)
+	}
+	if err := os.Rename(tmp, cacheDir); err != nil {
+		return fmt.Errorf("store catalog cache entry: %w", err)
+	}
+	return nil
 }
 
 func extractCatalogTo(ctx context.Context, handler operator.CatalogHandler, imgSpec image.ImageSpec, catalog, indexDir string, opts mirror.CopyOptions) (string, error) {

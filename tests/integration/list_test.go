@@ -108,6 +108,13 @@ Invalid catalog reference "registry.redhat.io/redhat/community-operator-index:vf
 		header := []string{"NAME", "DISPLAY NAME", "DEFAULT CHANNEL"}
 		compareTableOutput(header, result.Stdout, expected)
 	})
+	It("should list operators when the cache directory cannot be created", func() {
+		notADir := filepath.Join(GinkgoT().TempDir(), "file")
+		Expect(os.WriteFile(notADir, nil, 0o600)).To(Succeed())
+		result, err := runner.ListOperators(ctx, "--catalog", happyPathCatalog, "--cache-dir", notADir)
+		expectOcMirrorCommandSuccess(result, err)
+		Expect(result.Stdout).To(ContainSubstring("foo"))
+	})
 	It("should list channels of a specific operator", func() {
 		result, err := runner.ListOperators(ctx, "--catalog", happyPathCatalog, "--package", "foo")
 		expectOcMirrorCommandSuccess(result, err)
