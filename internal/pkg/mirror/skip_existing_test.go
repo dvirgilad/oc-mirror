@@ -66,6 +66,7 @@ func newSkipFixture(t *testing.T) skipFixture {
 	}
 	f := skipFixture{host: host}
 	f.imgDgst = put("dst/single:present", img)
+	put("src/img:present", img) // the source repository, asked for signatures
 
 	platformImg := func(arch string) v1.Image {
 		i, err := random.Image(128, 1)
@@ -133,18 +134,18 @@ func TestAlreadyMirrored(t *testing.T) {
 		}
 		return r
 	}
-	src := func(d string) types.ImageReference { return ref("docker://quay.example/src/img@" + d) }
+	src := func(d string) types.ImageReference { return ref("docker://" + f.host + "/src/img@" + d) }
 	dst := func(repoTag string) types.ImageReference { return ref("docker://" + f.host + "/" + repoTag) }
-	all := &copy.Options{PreserveDigests: true, ImageListSelection: copy.CopyAllImages}
-	amdOnly := &copy.Options{PreserveDigests: true, ImageListSelection: copy.CopySpecificImages,
+	all := &copy.Options{SourceCtx: f.destCtx, PreserveDigests: true, ImageListSelection: copy.CopyAllImages}
+	amdOnly := &copy.Options{SourceCtx: f.destCtx, PreserveDigests: true, ImageListSelection: copy.CopySpecificImages,
 		InstancePlatforms: []copy.InstancePlatformFilter{{OS: "linux", Architecture: "amd64"}}}
-	s390 := &copy.Options{PreserveDigests: true, ImageListSelection: copy.CopySpecificImages,
+	s390 := &copy.Options{SourceCtx: f.destCtx, PreserveDigests: true, ImageListSelection: copy.CopySpecificImages,
 		InstancePlatforms: []copy.InstancePlatformFilter{{OS: "linux", Architecture: "amd64"}, {OS: "linux", Architecture: "s390x"}}}
-	system := &copy.Options{PreserveDigests: true, ImageListSelection: copy.CopySystemImage}
+	system := &copy.Options{SourceCtx: f.destCtx, PreserveDigests: true, ImageListSelection: copy.CopySystemImage}
 	opts := f.baseOpts
 	off := CopyOptions{}
 	artifacts := CopyOptions{SkipExisting: true, RemoveOciArtifacts: "all"}
-	cacheOpts := CopyOptions{SkipExisting: true, LocalStorageFQDN: "localhost:55000"}
+	cacheOpts := CopyOptions{SkipExisting: true, LocalStorageFQDN: f.host}
 	cacheTag := func(d string) string { return strings.Replace(d, ":", "-", 1) }
 
 	tests := []struct {
@@ -165,14 +166,14 @@ func TestAlreadyMirrored(t *testing.T) {
 		{"host platform selection", src(f.idxDgst), dst("dst/multi:full"), system, &opts, false},
 		{"flag off", src(f.imgDgst), dst("dst/single:present"), all, &off, false},
 		{"artifact removal changes the image", src(f.imgDgst), dst("dst/single:present"), all, &artifacts, false},
-		{"digests not preserved", src(f.imgDgst), dst("dst/single:present"), &copy.Options{ImageListSelection: copy.CopyAllImages}, &opts, false},
+		{"digests not preserved", src(f.imgDgst), dst("dst/single:present"), &copy.Options{SourceCtx: f.destCtx, ImageListSelection: copy.CopyAllImages}, &opts, false},
 		{"source by tag", ref("docker://quay.example/src/img:latest"), dst("dst/single:present"), all, &opts, false},
-		{"push from cache, present", ref("docker://localhost:55000/src/img:" + cacheTag(f.imgDgst)), dst("dst/single:present"), all, &cacheOpts, true},
-		{"push from cache, missing", ref("docker://localhost:55000/src/img:" + cacheTag(f.imgDgst)), dst("dst/single:absent"), all, &cacheOpts, false},
-		{"push from cache, list complete", ref("docker://localhost:55000/src/img:" + cacheTag(f.idxDgst)), dst("dst/multi:full"), all, &cacheOpts, true},
-		{"push from cache, list sparse", ref("docker://localhost:55000/src/img:" + cacheTag(f.sparse)), dst("dst/sparse:list"), all, &cacheOpts, false},
+		{"push from cache, present", ref("docker://" + f.host + "/src/img:" + cacheTag(f.imgDgst)), dst("dst/single:present"), all, &cacheOpts, true},
+		{"push from cache, missing", ref("docker://" + f.host + "/src/img:" + cacheTag(f.imgDgst)), dst("dst/single:absent"), all, &cacheOpts, false},
+		{"push from cache, list complete", ref("docker://" + f.host + "/src/img:" + cacheTag(f.idxDgst)), dst("dst/multi:full"), all, &cacheOpts, true},
+		{"push from cache, list sparse", ref("docker://" + f.host + "/src/img:" + cacheTag(f.sparse)), dst("dst/sparse:list"), all, &cacheOpts, false},
 		{"digest-like tag outside the cache", ref("docker://quay.example/src/img:" + cacheTag(f.imgDgst)), dst("dst/single:present"), all, &cacheOpts, false},
-		{"cache tag that isn't a digest", ref("docker://localhost:55000/src/img:v1"), dst("dst/single:present"), all, &cacheOpts, false},
+		{"cache tag that isn't a digest", ref("docker://" + f.host + "/src/img:v1"), dst("dst/single:present"), all, &cacheOpts, false},
 		{"destination not a registry", src(f.imgDgst), ref("oci:" + t.TempDir() + ":x"), all, &opts, false},
 	}
 	for _, tt := range tests {

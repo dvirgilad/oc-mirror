@@ -282,6 +282,11 @@ func RetryFlags() (pflag.FlagSet, *retry.Options) {
 	return fs, &opts
 }
 
+// enforcesPolicy reports whether images copied in mode are checked against the trust policy.
+func (opts *GlobalOptions) enforcesPolicy(mode Mode) bool {
+	return opts.SecurePolicy && mode != DiskToMirror
+}
+
 // getPolicyContext returns a *signature.PolicyContext based on opts.
 func (opts *GlobalOptions) GetPolicyContext(mode Mode) (*signature.PolicyContext, error) {
 	var policy *signature.Policy // This could be cached across calls in opts.
@@ -293,7 +298,7 @@ func (opts *GlobalOptions) GetPolicyContext(mode Mode) (*signature.PolicyContext
 	// * the images in the cache have already been verified during mirror to disk workflow
 
 	switch {
-	case !opts.SecurePolicy || mode == DiskToMirror:
+	case !opts.enforcesPolicy(mode):
 		policy = &signature.Policy{Default: []signature.PolicyRequirement{signature.NewPRInsecureAcceptAnything()}}
 	case opts.PolicyPath == "":
 		policy, err = signature.DefaultPolicy(nil)

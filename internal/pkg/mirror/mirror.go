@@ -207,7 +207,9 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 		}
 	}
 
-	if opts.DigestFile == "" && alreadyMirrored(ctx, srcRef, destRef, destinationCtx, co, opts) {
+	// Skipping would report an image as mirrored without checking it against the trust policy.
+	canSkip := opts.DigestFile == "" && !opts.Global.enforcesPolicy(Mode(o.Mode))
+	if canSkip && alreadyMirrored(ctx, srcRef, destRef, destinationCtx, co, opts) {
 		return nil
 	}
 
