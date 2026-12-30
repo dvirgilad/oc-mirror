@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,7 +92,7 @@ func (c GCRCatalogBuilder) RebuildCatalog(ctx context.Context, catalogCopyRef v2
 
 	layoutDir := strings.Replace(configPath, operatorCatalogConfigDir, operatorCatalogFilteredImageDir, -1)
 
-	err = copy.Copy(originCatalogLayoutDir, layoutDir)
+	err = cloneLayout(originCatalogLayoutDir, layoutDir)
 	if err != nil {
 		return fmt.Errorf("error creating OCI layout: %v", err)
 	}
@@ -130,6 +132,37 @@ func (c GCRCatalogBuilder) RebuildCatalog(ctx context.Context, catalogCopyRef v2
 	err = os.WriteFile(filepath.Join(filteredDir, "digest"), []byte(digest), 0644) //nolint:gosec
 	if err != nil {
 		return err
+	}
+	return nil
+}
+
+// cloneLayout copies an OCI layout. Blobs never change, so they are hard links if possible.
+func cloneLayout(from, to string) error {
+	blobs := filepath.Join(from, "blobs") + string(filepath.Separator)
+	err := filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(from, path)
+		if err != nil {
+			return err //nolint:wrapcheck // wrapped below
+		}
+		dest := filepath.Join(to, rel)
+		if entry.IsDir() {
+			return os.MkdirAll(dest, 0o755) //nolint:wrapcheck // wrapped below
+		}
+		if strings.HasPrefix(path, blobs) {
+			if err := os.Remove(dest); err != nil && !errors.Is(err, fs.ErrNotExist) { //nolint:gosec // both directories belong to oc-mirror
+				return err //nolint:wrapcheck // wrapped below
+			}
+			if os.Link(path, dest) == nil { //nolint:gosec // both directories belong to oc-mirror
+				return nil
+			}
+		}
+		return copy.Copy(path, dest) //nolint:wrapcheck // wrapped below
+	})
+	if err != nil {
+		return fmt.Errorf("clone %s: %w", from, err)
 	}
 	return nil
 }

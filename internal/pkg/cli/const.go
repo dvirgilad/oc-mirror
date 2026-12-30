@@ -21,4 +21,5 @@ const (
 	helmIndexesDir            string = "indexes"
 	maxParallelLayerDownloads uint   = 5
 	maxParallelImageDownloads uint   = 4
+	maxParallelFlag           uint   = 50 // for --parallel-images and --parallel-layers
 )

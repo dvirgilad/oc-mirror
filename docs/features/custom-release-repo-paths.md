@@ -78,6 +78,10 @@ disk-to-mirror, which places the images in the requested repositories at the
 destination. The same archive can therefore be pushed to registries with
 different repository layouts.
 
+The exception is `--target-registry`: the cluster resources that mirror-to-disk
+writes for that registry do use both fields, so they match what disk-to-mirror
+pushes with the same configuration.
+
 Use the same fields in the `DeleteImageSetConfiguration` when generating delete
 metadata:
 

@@ -85,14 +85,16 @@ oc-mirror --v2 -c ./isc.yaml --workspace file:///home/user/oc-mirror/workspace d
 |------|-------------|
 | `-c`, `--config` | Path to ImageSetConfiguration file (required) |
 | `--dry-run` | Preview what would be mirrored without copying. See [Dry Run](dry-run.md) |
-| `--parallel-images` | Number of images mirrored in parallel (default 4, max 10) |
-| `--parallel-layers` | Number of image layers mirrored in parallel (default 5, max 10) |
+| `--parallel-images` | Number of images mirrored in parallel (default 4, max 50) |
+| `--parallel-layers` | Number of image layers mirrored in parallel (default 5, max 50) |
 | `--image-timeout` | Timeout for mirroring a single image (default 10m) |
 | `--max-nested-paths` | Limit nested paths for registries that restrict path depth |
 | `--log-level` | Log level: info, debug, trace, error (default info) |
 | `--secure-policy` | Enable signature verification. See [Signature Verification](signature-verification.md) |
 | `--remove-signatures` | Do not copy image signatures to the destination |
 | `--cache-dir` | Override the default cache directory (defaults to `$HOME`; see [Archive Management](archive-management.md)) |
+
+The defaults of `--parallel-images` and `--parallel-layers` are low because public registries limit the rate of requests. If the network and the registries on both sides allow it, higher values such as `--parallel-images 10 --parallel-layers 10` make mirroring much faster, especially with many small images or a high latency. Go back to lower values if a registry answers with `429 Too Many Requests` or images time out.
 
 Signature handling can also be configured at a more granular level using YAML configuration files in the `registries.d` directory, allowing per-registry control over signature behavior.
 

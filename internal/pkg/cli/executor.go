@@ -28,7 +28,6 @@ import (
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/registry"
-	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -51,6 +50,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/helm"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/imagebuilder"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/localstorage"
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/manifest"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/mirror"
@@ -263,6 +263,7 @@ func NewMirrorCmd(log clog.PluggableLoggerInterface) *cobra.Command {
 	cmd.PersistentFlags().BoolVar(&opts.Global.V2, "v2", false, "Redirect the flow to oc-mirror v2")
 	cmd.PersistentFlags().UintVar(&opts.ParallelLayerImages, "parallel-layers", maxParallelLayerDownloads, "Indicates the number of image layers mirrored in parallel")
 	cmd.PersistentFlags().UintVar(&opts.ParallelImages, "parallel-images", maxParallelImageDownloads, "Indicates the number of images mirrored in parallel")
+	cmd.PersistentFlags().BoolVar(&opts.SkipExisting, "skip-existing", true, "Skip copying images pinned by digest that the destination already holds, signatures included, instead of re-checking each one against the source. Has no effect with --secure-policy")
 	cmd.PersistentFlags().BoolVar(&opts.Global.CpuProf, "cpu-prof", false, "Enable CPU profiling")
 	cmd.PersistentFlags().BoolVar(&opts.Global.MemProf, "mem-prof", false, "Enable Memory profiling")
 	cmd.PersistentFlags().StringVar(&opts.Global.RegistriesDirPath, "registries.d", "", "use registry configuration files in `DIR` (e.g. for container signature storage)")
@@ -282,6 +283,7 @@ func NewMirrorCmd(log clog.PluggableLoggerInterface) *cobra.Command {
 	cmd.Flags().DurationVar(&opts.Global.CommandTimeout, "image-timeout", 10*time.Minute, "Timeout for mirroring an image")
 	cmd.Flags().BoolVar(&opts.Global.SecurePolicy, "secure-policy", false, "If set, will enable signature verification (secure policy for signature verification)")
 	cmd.Flags().IntVar(&opts.Global.MaxNestedPaths, "max-nested-paths", 0, "Number of nested paths, for destination registries that limit nested paths")
+	cmd.Flags().StringVar(&opts.Global.TargetRegistry, "target-registry", "", "Mirror to disk only: the registry you will push to later (docker://host[:port][/path]). The IDMS, ITMS and CatalogSource files for it are written now, without contacting it")
 	cmd.Flags().BoolVar(&opts.Global.StrictArchiving, "strict-archive", false, "If set, generates archives that are strictly less than archiveSize (set in the imageSetConfig). Mirroring will exit in error if a file being archived exceed archiveSize(GB)")
 	cmd.Flags().StringVar(&opts.RootlessStoragePath, "rootless-storage-path", "", "Override the default container rootless storage path (usually in etc/containers/storage.conf)")
 	cmd.Flags().BoolVar(&opts.RemoveSignatures, "remove-signatures", false, "Do not copy image signature")
@@ -422,6 +424,9 @@ func (o *ExecutorSchema) Validate(dest []string) error { //nolint:cyclop // pre-
 			return fmt.Errorf("--since flag needs to be in format yyyy-MM-dd")
 		}
 	}
+	if err := validateTargetRegistry(o.Opts.Global.TargetRegistry, dest[0]); err != nil {
+		return err
+	}
 	if o.Opts.IsDryRunManifestLists && o.Opts.IsDryRun {
 		return fmt.Errorf("--dry-run and --dry-run-manifest-lists cannot be used together")
 	}
@@ -429,11 +434,11 @@ func (o *ExecutorSchema) Validate(dest []string) error { //nolint:cyclop // pre-
 		o.Opts.IsDryRun = true
 	}
 	// OCPBUGS-58467
-	if o.Opts.ParallelImages > 10 || o.Opts.ParallelImages < 1 {
-		return fmt.Errorf("the flag parallel-images must be between the range 1 to 10")
+	if o.Opts.ParallelImages > maxParallelFlag || o.Opts.ParallelImages < 1 {
+		return fmt.Errorf("the flag parallel-images must be between the range 1 to %d", maxParallelFlag)
 	}
-	if o.Opts.ParallelLayerImages > 10 || o.Opts.ParallelLayerImages < 1 {
-		return fmt.Errorf("the flag parallel-layers must be between the range 1 to 10")
+	if o.Opts.ParallelLayerImages > maxParallelFlag || o.Opts.ParallelLayerImages < 1 {
+		return fmt.Errorf("the flag parallel-layers must be between the range 1 to %d", maxParallelFlag)
 	}
 	if strings.Contains(dest[0], consts.FileProtocol) && o.Opts.Global.WorkingDir != "" {
 		return fmt.Errorf("when destination is file://, mirrorToDisk workflow is assumed, and the --workspace argument is not needed")
@@ -594,6 +599,9 @@ func (o *ExecutorSchema) Complete(args []string) error {
 	if err := release.ValidatePlatformDestination(o.Config.Mirror.Platform, *o.Opts); err != nil {
 		return err
 	}
+	if err := o.validateTargetPlatform(); err != nil {
+		return err
+	}
 
 	err = o.setupWorkingDir()
 	if err != nil {
@@ -652,6 +660,8 @@ func (o *ExecutorSchema) Run(cmd *cobra.Command, args []string) error {
 
 	startTime := time.Now()
 	go o.startLocalRegistry()
+	blobInfo := localstorage.OpenBlobInfoCache(o.LocalStorageDisk)
+	o.Opts.Global.BlobInfoCacheDir = blobInfo.Dir()
 
 	switch {
 	case o.Opts.IsMirrorToDisk():
@@ -663,6 +673,17 @@ func (o *ExecutorSchema) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	o.stopLocalRegistry(cmd.Context())
+	if o.Opts.IsDiskToMirror() {
+		if waitErr := o.MirrorUnArchiver.Wait(); waitErr != nil {
+			err = errors.Join(err, waitErr)
+		}
+	}
+	if closeErr := blobInfo.Close(); closeErr != nil {
+		o.Log.Debug("%v", closeErr)
+	}
+	if flushErr := localstorage.Flush(); flushErr != nil {
+		err = errors.Join(err, fmt.Errorf("the local cache may be incomplete: %w", flushErr))
+	}
 
 	o.Log.Info("mirror time     : %v", time.Since(startTime))
 	o.Log.Info(emoji.WavingHandSign + " Goodbye, thank you for using oc-mirror")
@@ -689,7 +710,7 @@ storage:
     enabled: true
   cache:
     blobdescriptor: inmemory
-  filesystem:
+  ` + localstorage.DriverName + `:
     rootdirectory: {{ .LocalStorageDisk }}
 http:
   addr: {{ .LocalStorageHost }}:{{ .LocalStoragePort }}
@@ -938,7 +959,11 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 
 	// call the batch worker
 	// NOTE: we will check for batch errors at the end
-	copiedSchema, batchError := o.Batch.Worker(cmd.Context(), collectorSchema, *o.Opts)
+	copyOpts := *o.Opts
+	copyOpts.ImageCopied = func(img v2alpha1.CopyImageSchema, platforms []v2alpha1.InstancePlatformFilter) {
+		o.MirrorArchiver.AddImage(cmd.Context(), img, platforms)
+	}
+	copiedSchema, batchError := o.Batch.Worker(cmd.Context(), collectorSchema, copyOpts)
 
 	// OCPBUGS-45580: add the rebuilt catalog image to the collectorSchema so that
 	// it also gets added to the archive. When using the GCRCatalogBuilder implementation,
@@ -947,11 +972,14 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 	if _, ok := o.CatalogBuilder.(*imagebuilder.GCRCatalogBuilder); ok {
 		copiedSchema, err = addRebuiltCatalogs(copiedSchema)
 		if err != nil {
-			return err
+			return errors.Join(err, o.MirrorArchiver.Discard())
 		}
 	}
 
 	if batchError != nil {
+		if err := o.MirrorArchiver.Discard(); err != nil {
+			o.Log.Warn("unable to remove the unfinished archive: %v", err)
+		}
 		return batchError
 	}
 
@@ -966,16 +994,19 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 	// Written on every run: a reused workspace may hold an earlier record, and
 	// disk-to-mirror would then exclude images this run copied.
 	if err := skipped.WriteOperandPlatforms(o.Opts.Global.WorkingDir, copiedSchema.OperandPlatforms); err != nil {
-		return fmt.Errorf("unable to record skipped images: %w", err)
+		return errors.Join(fmt.Errorf("unable to record skipped images: %w", err), o.MirrorArchiver.Discard())
 	}
 	o.Log.Debug("recorded %d operand platform decisions", len(copiedSchema.OperandPlatforms))
 
 	o.Log.Info(emoji.Package + " Preparing the tarball archive...")
 	// The registry is stopped via callback once BuildArchive no longer needs it (see
 	// BuildArchive's doc comment), and before it archives working-dir/logs/registry-*.log.
-	return o.MirrorArchiver.BuildArchive(cmd.Context(), copiedSchema, func() {
+	if err := o.MirrorArchiver.BuildArchive(cmd.Context(), copiedSchema, func() {
 		o.stopLocalRegistry(cmd.Context())
-	})
+	}); err != nil {
+		return err
+	}
+	return o.generateClusterResourcesForTarget(copiedSchema.AllImages)
 }
 
 // RunMirrorToMirror - execute the mirror to mirror functionality
@@ -1428,28 +1459,27 @@ func excludeImages(images []v2alpha1.CopyImageSchema, excluded []v2alpha1.Blocke
 	if excluded == nil {
 		return images
 	}
-	images = slices.DeleteFunc(images, func(image v2alpha1.CopyImageSchema) bool {
+	patterns := make([]*regexp.Regexp, 0, len(excluded))
+	for _, excludedImage := range excluded {
+		if pattern, err := regexp.Compile(excludedImage.Name); err == nil {
+			patterns = append(patterns, pattern)
+		}
+	}
+	withoutTransport := func(ref string) string {
+		if parts := strings.Split(ref, "://"); len(parts) > 1 {
+			return parts[1]
+		}
+		return ref
+	}
+	return slices.DeleteFunc(images, func(image v2alpha1.CopyImageSchema) bool {
 		if image.Origin == "" {
 			return false
 		}
-		isInSlice := slices.ContainsFunc(excluded, func(excludedImage v2alpha1.BlockedImage) bool {
-			imgOrigin := image.Origin
-			imgDest := image.Destination
-			if strings.Contains(imgOrigin, "://") {
-				splittedImageOrigin := strings.Split(imgOrigin, "://")
-				imgOrigin = splittedImageOrigin[1]
-			}
-			if strings.Contains(imgDest, "://") {
-				splittedImageDest := strings.Split(imgDest, "://")
-				imgDest = splittedImageDest[1]
-			}
-			matchesOrigin, _ := regexp.MatchString(excludedImage.Name, imgOrigin)
-			matchesDest, _ := regexp.MatchString(excludedImage.Name, imgDest)
-			return matchesOrigin || matchesDest
+		origin, dest := withoutTransport(image.Origin), withoutTransport(image.Destination)
+		return slices.ContainsFunc(patterns, func(pattern *regexp.Regexp) bool {
+			return pattern.MatchString(origin) || pattern.MatchString(dest)
 		})
-		return isInSlice
 	})
-	return images
 }
 
 func checkKeyWord(key_words []string, check string) string {

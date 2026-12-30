@@ -166,6 +166,35 @@ func TestExecutorMirroring(t *testing.T) {
 		}
 	})
 
+	t.Run("Testing Executor : mirrorToDisk discards the archive when copies fail", func(t *testing.T) {
+		collector := &Collector{Log: log, Config: cfg, Opts: *opts, Fail: false}
+		archiver := &recordingArchiver{}
+
+		ex := &ExecutorSchema{
+			Log:                 log,
+			Config:              cfg,
+			Opts:                opts,
+			Operator:            collector,
+			Release:             collector,
+			AdditionalImages:    collector,
+			HelmCollector:       collector,
+			Batch:               &Batch{Log: log, Config: cfg, Opts: *opts, Fail: true},
+			MirrorArchiver:      archiver,
+			LocalStorageService: *reg,
+			MakeDir:             MakeDir{},
+			LogsDir:             "/tmp/",
+			ClusterResources:    cr,
+		}
+
+		cmd := &cobra.Command{}
+		cmd.SetContext(t.Context())
+		ex.Opts.Mode = mirror.MirrorToDisk
+		err := ex.Run(cmd, []string{consts.FileProtocol + testFolder})
+		assert.ErrorContains(t, err, "forced error")
+		assert.Equal(t, 1, archiver.discarded)
+		assert.Zero(t, archiver.built)
+	})
+
 	t.Run("Testing Executor : mirrorToDisk --dry-run should pass", func(t *testing.T) {
 		opts.IsDryRun = true
 
@@ -595,23 +624,23 @@ func TestExecutorValidate(t *testing.T) {
 		}
 
 		// check ParallelImages
-		opts.ParallelImages = 11
+		opts.ParallelImages = 51
 		err := ex.Validate([]string{consts.FileProtocol + "test"})
-		assert.EqualError(t, err, "the flag parallel-images must be between the range 1 to 10")
+		assert.EqualError(t, err, "the flag parallel-images must be between the range 1 to 50")
 
 		opts.ParallelImages = 0
 		err = ex.Validate([]string{consts.FileProtocol + "test"})
-		assert.EqualError(t, err, "the flag parallel-images must be between the range 1 to 10")
+		assert.EqualError(t, err, "the flag parallel-images must be between the range 1 to 50")
 
 		// check ParallelLayerImages
 		opts.ParallelImages = 5
-		opts.ParallelLayerImages = 11
+		opts.ParallelLayerImages = 51
 		err = ex.Validate([]string{consts.FileProtocol + "test"})
-		assert.EqualError(t, err, "the flag parallel-layers must be between the range 1 to 10")
+		assert.EqualError(t, err, "the flag parallel-layers must be between the range 1 to 50")
 
 		opts.ParallelLayerImages = 0
 		err = ex.Validate([]string{consts.FileProtocol + "test"})
-		assert.EqualError(t, err, "the flag parallel-layers must be between the range 1 to 10")
+		assert.EqualError(t, err, "the flag parallel-layers must be between the range 1 to 50")
 
 		opts.ParallelImages = 5
 		opts.ParallelLayerImages = 4
@@ -1323,6 +1352,8 @@ func (o Mirror) Run(context.Context, string, string, mirror.Mode, *mirror.CopyOp
 	return nil
 }
 
+func (o MockMirrorUnArchiver) Wait() error { return nil }
+
 func (o MockMirrorUnArchiver) Unarchive() error {
 	if o.Fail {
 		return fmt.Errorf("forced unarchive error")
@@ -1422,6 +1453,26 @@ func (o *Collector) HelmImageCollector(ctx context.Context) (v2alpha1.CollectorS
 	}
 	return v2alpha1.CollectorSchema{}, nil
 }
+
+type recordingArchiver struct {
+	MockArchiver
+	built, discarded int
+}
+
+func (o *recordingArchiver) Discard() error {
+	o.discarded++
+	return nil
+}
+
+func (o *recordingArchiver) BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func()) error {
+	o.built++
+	return o.MockArchiver.BuildArchive(ctx, schema, onBlobsGathered)
+}
+
+func (o MockArchiver) AddImage(context.Context, v2alpha1.CopyImageSchema, []v2alpha1.InstancePlatformFilter) {
+}
+
+func (o MockArchiver) Discard() error { return nil }
 
 func (o MockArchiver) BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func()) error {
 	// return filepath.Join(o.destination, "mirror_000001.tar"), nil

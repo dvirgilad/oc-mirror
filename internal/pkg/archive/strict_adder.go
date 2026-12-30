@@ -2,6 +2,7 @@ package archive
 
 import (
 	"archive/tar"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -64,7 +65,7 @@ func (o *strictAdder) close() error {
 	if err != nil {
 		o.logger.Warn("error closing archive writer : %v", err)
 	}
-	return o.archiveFile.Close()
+	return errors.Join(err, o.archiveFile.Close())
 }
 
 // addFile copies the contents of the `pathToFile` file from the disk into

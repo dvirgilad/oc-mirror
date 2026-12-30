@@ -207,6 +207,12 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 		}
 	}
 
+	// Skipping would report an image as mirrored without checking it against the trust policy.
+	canSkip := opts.DigestFile == "" && !opts.Global.enforcesPolicy(Mode(o.Mode))
+	if canSkip && alreadyMirrored(ctx, srcRef, destRef, destinationCtx, co, opts) {
+		return nil
+	}
+
 	//nolint:wrapcheck // context will be added by the calling function
 	return retry.IfNecessary(ctx, func() error {
 		manifestBytes, err := o.mc.CopyImage(ctx, policyContext, destRef, srcRef, co)

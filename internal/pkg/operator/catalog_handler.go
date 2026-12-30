@@ -38,6 +38,18 @@ func (o CatalogHandler) GetDeclarativeConfig(ctx context.Context, filePath strin
 	return dc, nil
 }
 
+// GetDeclarativeConfigToFilter loads the part of the catalog that filterCatalog needs.
+func (o CatalogHandler) GetDeclarativeConfigToFilter(ctx context.Context, filePath string, iscCatalogFilter v2alpha1.Operator) (*declcfg.DeclarativeConfig, error) {
+	if len(iscCatalogFilter.Packages) == 0 {
+		return o.GetDeclarativeConfig(ctx, filePath)
+	}
+	packages := make([]string, 0, len(iscCatalogFilter.Packages))
+	for _, pkg := range iscCatalogFilter.Packages {
+		packages = append(packages, pkg.Name)
+	}
+	return loadPackagesForFilter(ctx, os.DirFS(filePath), packages)
+}
+
 func saveDeclarativeConfig(fbc declcfg.DeclarativeConfig, path string) error {
 	if err := declcfg.WriteFS(fbc, path, declcfg.WriteJSON, ".json"); err != nil {
 		return fmt.Errorf("failed to save catalog config: %w", err)

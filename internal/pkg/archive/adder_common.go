@@ -2,9 +2,10 @@ package archive
 
 import (
 	"archive/tar"
-	"io"
 	"io/fs"
 	"os"
+
+	tarutils "github.com/openshift/oc-mirror/v2/internal/pkg/archive/utils"
 )
 
 func addFileToWriter(fi fs.FileInfo, pathToFile, pathInTar string, tarWriter *tar.Writer) error {
@@ -25,7 +26,7 @@ func addFileToWriter(fi fs.FileInfo, pathToFile, pathInTar string, tarWriter *ta
 	defer file.Close()
 
 	// Copy the file contents to the tar archive
-	if _, err := io.Copy(tarWriter, file); err != nil {
+	if _, err := tarutils.Copy(tarWriter, file); err != nil {
 		return err
 	}
 	return nil

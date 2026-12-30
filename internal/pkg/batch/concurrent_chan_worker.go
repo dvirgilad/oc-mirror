@@ -223,6 +223,9 @@ collect:
 			logImageSuccess(o.Log, &res.img, &opts)
 			copiedImages.AllImages = append(copiedImages.AllImages, res.img)
 			incrementTotals(res.imgType, &copiedImages)
+			if opts.ImageCopied != nil {
+				opts.ImageCopied(res.img, copiedImages.PlatformFilters[res.img.Origin])
+			}
 		default:
 			m.Lock()
 			errArray = append(errArray, *err)

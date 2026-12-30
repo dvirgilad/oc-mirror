@@ -89,8 +89,8 @@ The batch worker (`internal/pkg/batch`) copies images concurrently using gorouti
 
 ## Archive System
 
-- **M2D**: creates a tar archive containing cached manifests, blobs (incremental via history), the working directory, and the `ImageSetConfiguration`.
-- **D2M**: extracts the tar archive back into the cache and working directory.
+- **M2D**: creates a tar archive containing cached manifests, blobs (incremental via history), the working directory, and the `ImageSetConfiguration`. The blobs of an image are added as soon as the image is copied, while other images are still being copied. The archive is built in `unfinished-archive/` in the destination and moved out of it when it is complete.
+- **D2M**: extracts the tar archive back into the cache and working directory. Blobs are extracted in the background, and the cache registry reads those that aren't extracted yet from the archive. Blobs that are already in the cache are verified and not extracted again.
 - **History** (`internal/pkg/history`): tracks which blobs have been archived previously, enabling incremental archives. Controlled by the `--since` flag.
 
 ## Local Cache Registry
@@ -99,6 +99,8 @@ oc-mirror runs an embedded Docker Distribution registry on localhost (default po
 - **M2D**: images are copied source -> local cache, then archived
 - **D2M**: archive is extracted to cache, images copied cache -> destination
 - **M2M**: operator catalogs are cached locally; other images go direct
+
+Its storage driver (`internal/pkg/localstorage`) uses the layout of Docker Distribution's `filesystem` driver, but flushes files to the disk in the background. `localstorage.Flush()` waits for that at the end of a run.
 
 ## Cluster Resources Generation
 

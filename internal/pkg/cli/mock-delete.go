@@ -3,8 +3,6 @@ package cli
 import (
 	"context"
 
-	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
-
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 )
 
