@@ -434,11 +434,11 @@ func (o *ExecutorSchema) Validate(dest []string) error { //nolint:cyclop // pre-
 		o.Opts.IsDryRun = true
 	}
 	// OCPBUGS-58467
-	if o.Opts.ParallelImages > 10 || o.Opts.ParallelImages < 1 {
-		return fmt.Errorf("the flag parallel-images must be between the range 1 to 10")
+	if o.Opts.ParallelImages > maxParallelFlag || o.Opts.ParallelImages < 1 {
+		return fmt.Errorf("the flag parallel-images must be between the range 1 to %d", maxParallelFlag)
 	}
-	if o.Opts.ParallelLayerImages > 10 || o.Opts.ParallelLayerImages < 1 {
-		return fmt.Errorf("the flag parallel-layers must be between the range 1 to 10")
+	if o.Opts.ParallelLayerImages > maxParallelFlag || o.Opts.ParallelLayerImages < 1 {
+		return fmt.Errorf("the flag parallel-layers must be between the range 1 to %d", maxParallelFlag)
 	}
 	if strings.Contains(dest[0], consts.FileProtocol) && o.Opts.Global.WorkingDir != "" {
 		return fmt.Errorf("when destination is file://, mirrorToDisk workflow is assumed, and the --workspace argument is not needed")
@@ -1439,28 +1439,27 @@ func excludeImages(images []v2alpha1.CopyImageSchema, excluded []v2alpha1.Blocke
 	if excluded == nil {
 		return images
 	}
-	images = slices.DeleteFunc(images, func(image v2alpha1.CopyImageSchema) bool {
+	patterns := make([]*regexp.Regexp, 0, len(excluded))
+	for _, excludedImage := range excluded {
+		if pattern, err := regexp.Compile(excludedImage.Name); err == nil {
+			patterns = append(patterns, pattern)
+		}
+	}
+	withoutTransport := func(ref string) string {
+		if parts := strings.Split(ref, "://"); len(parts) > 1 {
+			return parts[1]
+		}
+		return ref
+	}
+	return slices.DeleteFunc(images, func(image v2alpha1.CopyImageSchema) bool {
 		if image.Origin == "" {
 			return false
 		}
-		isInSlice := slices.ContainsFunc(excluded, func(excludedImage v2alpha1.BlockedImage) bool {
-			imgOrigin := image.Origin
-			imgDest := image.Destination
-			if strings.Contains(imgOrigin, "://") {
-				splittedImageOrigin := strings.Split(imgOrigin, "://")
-				imgOrigin = splittedImageOrigin[1]
-			}
-			if strings.Contains(imgDest, "://") {
-				splittedImageDest := strings.Split(imgDest, "://")
-				imgDest = splittedImageDest[1]
-			}
-			matchesOrigin, _ := regexp.MatchString(excludedImage.Name, imgOrigin)
-			matchesDest, _ := regexp.MatchString(excludedImage.Name, imgDest)
-			return matchesOrigin || matchesDest
+		origin, dest := withoutTransport(image.Origin), withoutTransport(image.Destination)
+		return slices.ContainsFunc(patterns, func(pattern *regexp.Regexp) bool {
+			return pattern.MatchString(origin) || pattern.MatchString(dest)
 		})
-		return isInSlice
 	})
-	return images
 }
 
 func checkKeyWord(key_words []string, check string) string {

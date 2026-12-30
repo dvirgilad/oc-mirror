@@ -595,23 +595,23 @@ func TestExecutorValidate(t *testing.T) {
 		}
 
 		// check ParallelImages
-		opts.ParallelImages = 11
+		opts.ParallelImages = 51
 		err := ex.Validate([]string{consts.FileProtocol + "test"})
-		assert.EqualError(t, err, "the flag parallel-images must be between the range 1 to 10")
+		assert.EqualError(t, err, "the flag parallel-images must be between the range 1 to 50")
 
 		opts.ParallelImages = 0
 		err = ex.Validate([]string{consts.FileProtocol + "test"})
-		assert.EqualError(t, err, "the flag parallel-images must be between the range 1 to 10")
+		assert.EqualError(t, err, "the flag parallel-images must be between the range 1 to 50")
 
 		// check ParallelLayerImages
 		opts.ParallelImages = 5
-		opts.ParallelLayerImages = 11
+		opts.ParallelLayerImages = 51
 		err = ex.Validate([]string{consts.FileProtocol + "test"})
-		assert.EqualError(t, err, "the flag parallel-layers must be between the range 1 to 10")
+		assert.EqualError(t, err, "the flag parallel-layers must be between the range 1 to 50")
 
 		opts.ParallelLayerImages = 0
 		err = ex.Validate([]string{consts.FileProtocol + "test"})
-		assert.EqualError(t, err, "the flag parallel-layers must be between the range 1 to 10")
+		assert.EqualError(t, err, "the flag parallel-layers must be between the range 1 to 50")
 
 		opts.ParallelImages = 5
 		opts.ParallelLayerImages = 4

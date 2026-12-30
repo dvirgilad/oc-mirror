@@ -187,7 +187,7 @@ func signaturesMirrored(ctx context.Context, srcRef, destRef types.ImageReferenc
 	}
 	// Each lookup costs round trips to the source registry, so don't add them up.
 	group, ctx := errgroup.WithContext(ctx)
-	group.SetLimit(max(1, int(co.MaxParallelDownloads))) //nolint:gosec // at most 10, see --parallel-layers
+	group.SetLimit(max(1, int(co.MaxParallelDownloads))) //nolint:gosec // a small number, see --parallel-layers
 	for _, d := range digests {
 		group.Go(func() error {
 			want, err := sigstoreSignatures(ctx, srcRef, co.SourceCtx, d)
