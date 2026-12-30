@@ -2,12 +2,13 @@ package archive
 
 import (
 	"archive/tar"
+	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 
+	tarutils "github.com/openshift/oc-mirror/v2/internal/pkg/archive/utils"
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 )
 
@@ -82,7 +83,7 @@ func (o *permissiveAdder) close() error {
 	if err != nil {
 		o.logger.Warn("error closing archive writer : %v", err)
 	}
-	return o.archiveFile.Close()
+	return errors.Join(err, o.archiveFile.Close())
 
 }
 
@@ -248,7 +249,7 @@ func (o *permissiveAdder) exceptionChunk(oversizedFileInfo fs.FileInfo, oversize
 	defer file.Close()
 
 	// Copy the file contents to the tar archive
-	if _, err := io.Copy(exceptionTarWriter, file); err != nil {
+	if _, err := tarutils.Copy(exceptionTarWriter, file); err != nil {
 		return err
 	}
 

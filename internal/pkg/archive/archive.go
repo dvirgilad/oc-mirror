@@ -10,6 +10,7 @@ import (
 	"time"
 
 	digest "github.com/opencontainers/go-digest"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
@@ -31,6 +32,8 @@ type MirrorArchive struct {
 	strictArchiving        bool
 	ignoreReleaseSignature bool
 	logger                 clog.PluggableLoggerInterface
+
+	early earlyBlobs
 }
 
 // NewMirrorArchive creates a new MirrorArchive instance
@@ -74,12 +77,35 @@ func NewMirrorArchive(opts *mirror.CopyOptions, destination, iscPath, workingDir
 // still-open log file - is archived. This lets callers stop the registry at the right
 // time, avoiding a race between the tar header size and the log file still growing.
 func (o *MirrorArchive) BuildArchive(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func()) error {
-	if err := o.createTarball(); err != nil {
-		return fmt.Errorf("unable to create the mirror archive: %w", err)
+	o.early.tasks.Wait()
+	err := o.addAll(ctx, schema, onBlobsGathered)
+	if o.adder != nil {
+		// make sure that any tarWriters or files opened by the adder are closed
+		if closeErr := o.adder.close(); err == nil && closeErr != nil {
+			err = fmt.Errorf("unable to finish the mirror archive: %w", closeErr)
+		}
 	}
+	if err != nil {
+		return errors.Join(err, o.removeUnfinished())
+	}
+	if err := o.moveFinished(); err != nil {
+		return err
+	}
+	// update history file with the added blobs
+	if _, err := o.history.Append(o.early.added); err != nil {
+		return fmt.Errorf("unable to update history metadata: %w", err)
+	}
+	return nil
+}
 
-	// 0 - make sure that any tarWriters or files opened by the adder are closed as we leave this method
-	defer o.adder.close()
+// addAll adds everything to the archive that isn't in it yet.
+func (o *MirrorArchive) addAll(ctx context.Context, schema v2alpha1.CollectorSchema, onBlobsGathered func()) error {
+	if err := o.open(); err != nil {
+		return err
+	}
+	if o.early.err != nil {
+		return fmt.Errorf("unable to add image blobs to the archive : %w", o.early.err)
+	}
 	// 1 - Add files and directories under the cache's docker/v2/repositories to the archive
 	repositoriesDir := filepath.Join(o.cacheDir, cacheRepositoriesDir)
 	err := o.adder.addAllFolder(repositoriesDir, o.cacheDir)
@@ -87,16 +113,11 @@ func (o *MirrorArchive) BuildArchive(ctx context.Context, schema v2alpha1.Collec
 		return fmt.Errorf("unable to add cache repositories to the archive : %w", err)
 	}
 	// 2 - Add blobs
-	blobsInHistory, err := o.history.Read()
-	if err != nil && !errors.Is(err, &history.EmptyHistoryError{}) {
-		return fmt.Errorf("unable to read history metadata from working-dir : %w", err)
-	}
-	// ignoring the error otherwise: continuing with an empty map in blobsInHistory
-
-	addedBlobs, err := o.addImagesDiff(ctx, schema, blobsInHistory)
+	addedBlobs, err := o.addImagesDiff(ctx, schema, o.early.history)
 	if err != nil {
 		return fmt.Errorf("unable to add image blobs to the archive : %w", err)
 	}
+	o.early.added = addedBlobs.Union(o.early.added)
 
 	// 3 - local registry no longer needed: let the caller stop it before working-dir is added
 	if onBlobsGathered != nil {
@@ -114,13 +135,50 @@ func (o *MirrorArchive) BuildArchive(ctx context.Context, schema v2alpha1.Collec
 	if err != nil {
 		return fmt.Errorf("unable to add image set configuration to the archive : %w", err)
 	}
-	// 6 - update history file with addedBlobs
-	_, err = o.history.Append(addedBlobs)
-	if err != nil {
-		return fmt.Errorf("unable to update history metadata: %w", err)
-	}
-
 	return nil
+}
+
+// open creates the archive and reads which blobs earlier archives have, unless that is done.
+func (o *MirrorArchive) open() error {
+	if o.early.opened {
+		return nil
+	}
+	if err := o.createTarball(); err != nil {
+		return fmt.Errorf("unable to create the mirror archive: %w", err)
+	}
+	blobsInHistory, err := o.history.Read()
+	if err != nil && !errors.Is(err, &history.EmptyHistoryError{}) {
+		return fmt.Errorf("unable to read history metadata from working-dir : %w", err)
+	}
+	// ignoring the error otherwise: continuing with an empty map in blobsInHistory
+	o.early.history = blobsInHistory
+	o.early.opened = true
+	return nil
+}
+
+func (o *MirrorArchive) unfinishedDir() string {
+	return filepath.Join(o.destination, unfinishedArchiveDir)
+}
+
+func (o *MirrorArchive) removeUnfinished() error {
+	if err := os.RemoveAll(o.unfinishedDir()); err != nil {
+		return fmt.Errorf("unable to remove the unfinished archive: %w", err)
+	}
+	return nil
+}
+
+// moveFinished moves the archive files to the destination.
+func (o *MirrorArchive) moveFinished() error {
+	files, err := os.ReadDir(o.unfinishedDir())
+	if err != nil {
+		return fmt.Errorf("unable to finish the mirror archive: %w", err)
+	}
+	for _, file := range files {
+		if err := os.Rename(filepath.Join(o.unfinishedDir(), file.Name()), filepath.Join(o.destination, file.Name())); err != nil {
+			return fmt.Errorf("unable to finish the mirror archive: %w", err)
+		}
+	}
+	return o.removeUnfinished()
 }
 
 // createTarball creates a tarball, there are two possible implementations currently:
@@ -134,10 +192,14 @@ func (o *MirrorArchive) createTarball() error {
 	var err error
 	var adder archiveAdder
 
+	// Files left by an interrupted run
+	if err := o.removeUnfinished(); err != nil {
+		return err
+	}
 	if o.strictArchiving {
-		adder, err = newStrictAdder(o.maxSize, o.destination, o.logger)
+		adder, err = newStrictAdder(o.maxSize, o.unfinishedDir(), o.logger)
 	} else {
-		adder, err = newPermissiveAdder(o.maxSize, o.destination, o.logger)
+		adder, err = newPermissiveAdder(o.maxSize, o.unfinishedDir(), o.logger)
 	}
 
 	if err != nil {
@@ -149,15 +211,47 @@ func (o *MirrorArchive) createTarball() error {
 	return nil
 }
 
+// gatherWorkers is how many images are looked up in the local registry at the same time.
+const gatherWorkers = 16
+
+type gatheredBlobs struct {
+	blobs sets.Set[string]
+	err   error
+}
+
+// gatherBlobs looks up the blobs of all images. The results are in the order of the images.
+func (o *MirrorArchive) gatherBlobs(ctx context.Context, schema v2alpha1.CollectorSchema) []gatheredBlobs {
+	results := make([]gatheredBlobs, len(schema.AllImages))
+	var group errgroup.Group
+	group.SetLimit(gatherWorkers)
+	for i, img := range schema.AllImages {
+		if blobs, ok := o.early.gathered[img.Destination]; ok {
+			results[i].blobs = blobs
+			continue
+		}
+		allowedPlatforms := platformNames(schema.PlatformFilters[img.Origin])
+		group.Go(func() error {
+			results[i].blobs, results[i].err = o.blobGatherer.GatherBlobs(ctx, img.Destination, allowedPlatforms)
+			return nil
+		})
+	}
+	_ = group.Wait() // errors are in results
+	return results
+}
+
+func platformNames(platforms []v2alpha1.InstancePlatformFilter) []string {
+	names := make([]string, len(platforms))
+	for i, p := range platforms {
+		names[i] = p.String()
+	}
+	return names
+}
+
 func (o *MirrorArchive) addImagesDiff(ctx context.Context, schema v2alpha1.CollectorSchema, historyBlobs sets.Set[string]) (sets.Set[string], error) {
 	allAddedBlobs := sets.New[string]()
-	for _, img := range schema.AllImages {
-		platformFilters := schema.PlatformFilters[img.Origin]
-		allowedPlatforms := make([]string, len(platformFilters))
-		for i, p := range platformFilters {
-			allowedPlatforms[i] = p.String()
-		}
-		imgBlobs, err := o.blobGatherer.GatherBlobs(ctx, img.Destination, allowedPlatforms)
+	gathered := o.gatherBlobs(ctx, schema)
+	for i, img := range schema.AllImages {
+		imgBlobs, err := gathered[i].blobs, gathered[i].err
 		var sigErr *SignatureBlobGathererError
 		if err != nil && !errors.As(err, &sigErr) {
 			return nil, fmt.Errorf("unable to find blobs corresponding to %s: %w", img.Destination, err)
@@ -179,7 +273,7 @@ func (o *MirrorArchive) addImagesDiff(ctx context.Context, schema v2alpha1.Colle
 			return nil, fmt.Errorf("unable to add blobs corresponding to %s: %w", img.Destination, err)
 		}
 
-		allAddedBlobs = allAddedBlobs.Union(addedBlobs)
+		allAddedBlobs.Insert(addedBlobs.UnsortedList()...)
 	}
 
 	return allAddedBlobs, nil
@@ -188,7 +282,7 @@ func (o *MirrorArchive) addImagesDiff(ctx context.Context, schema v2alpha1.Colle
 func (o *MirrorArchive) addBlobsDiff(collectedBlobs, historyBlobs, alreadyAddedBlobs sets.Set[string]) (sets.Set[string], error) {
 	blobsInDiff := sets.New[string]()
 	for hash := range collectedBlobs {
-		if historyBlobs.Has(hash) || alreadyAddedBlobs.Has(hash) {
+		if historyBlobs.Has(hash) || alreadyAddedBlobs.Has(hash) || o.early.added.Has(hash) {
 			continue
 		}
 		// Add to tar

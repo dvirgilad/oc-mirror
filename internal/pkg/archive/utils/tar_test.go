@@ -1,10 +1,29 @@
 package utils
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func TestWriteFile(t *testing.T) {
+	content := bytes.Repeat([]byte("0123456789"), copyBufferSize/4) // more than two buffers
+	path := filepath.Join(t.TempDir(), "new", "dir", "file")
+	for _, size := range []int{len(content), copyBufferSize, 3, 0} { // each replaces the last one
+		require.NoError(t, WriteFile(path, iotest.HalfReader(bytes.NewReader(content)), 0o640, int64(size)))
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(content[:size], got), "size %d", size)
+	}
+
+	err := WriteFile(path, iotest.ErrReader(assert.AnError), 0o640, 10)
+	require.ErrorIs(t, err, assert.AnError)
+}
 
 func TestSanitizeArchivePath(t *testing.T) {
 	cases := []struct {

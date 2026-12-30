@@ -19,6 +19,8 @@ import (
 	"go.podman.io/image/v5/manifest"
 	"go.podman.io/image/v5/signature"
 	"go.podman.io/image/v5/types"
+
+	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 )
 
 const defaultUserAgent string = "oc-mirror"
@@ -38,6 +40,7 @@ type GlobalOptions struct {
 	OverrideVariant        string        // Architecture variant to use for choosing images, instead of the runtime one
 	CommandTimeout         time.Duration // Timeout for the command execution
 	RegistriesConfPath     string        // Path to the "registries.conf" file
+	BlobInfoCacheDir       string        // Directory of the database of known blob locations, "" for the default of containers/image
 	TmpDir                 string        // Path to use for big temporary files
 	WorkingDir             string        // working directory
 	From                   string        // local storage for diskToMirror workflow
@@ -95,11 +98,14 @@ type CopyOptions struct {
 	UUID                     uuid.UUID // set uuid
 	ImageType                string    // release, catalog-operator, additionalImage
 	Stdout                   io.Writer
-	ParallelLayerImages      uint   // number of image layers to copy/delete concurrently
-	ParallelImages           uint   // number of images to copy/delete concurrently
-	Function                 string // copy or delete (default is copy)
-	LocalStorageFQDN         string
-	RootlessStoragePath      string // used to override the container rootlesss storage path (usually set in /etc/containers/storage.conf)
+	ParallelLayerImages      uint // number of image layers to copy/delete concurrently
+	ParallelImages           uint // number of images to copy/delete concurrently
+	// ImageCopied, if set, is called for every image that a batch copied, one at a time.
+	// platforms are those the copy was limited to, if any.
+	ImageCopied         func(img v2alpha1.CopyImageSchema, platforms []v2alpha1.InstancePlatformFilter)
+	Function            string // copy or delete (default is copy)
+	LocalStorageFQDN    string
+	RootlessStoragePath string // used to override the container rootlesss storage path (usually set in /etc/containers/storage.conf)
 }
 
 // deprecatedTLSVerifyOption represents a deprecated --tls-verify option,
@@ -341,6 +347,7 @@ func (opts *GlobalOptions) NewSystemContext() *types.SystemContext {
 		VariantChoice:            opts.OverrideVariant,
 		SystemRegistriesConfPath: opts.RegistriesConfPath,
 		BigFilesTemporaryDir:     opts.TmpDir,
+		BlobInfoCacheDir:         opts.BlobInfoCacheDir,
 		DockerRegistryUserAgent:  defaultUserAgent,
 	}
 	return ctx

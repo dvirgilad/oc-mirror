@@ -42,6 +42,7 @@ func TestUnArchiver_UnArchive(t *testing.T) {
 		}
 		err = o.Unarchive()
 		assert.NoError(t, err)
+		assert.NoError(t, o.Wait())
 
 		assert.DirExists(t, filepath.Join(testFolder, "dst", "working-dir"))
 		assert.DirExists(t, filepath.Join(testFolder, "dst", "cache-dir"))
@@ -63,6 +64,7 @@ func TestUnArchiver_UnArchive(t *testing.T) {
 		assert.NoError(t, err)
 		err = o.Unarchive()
 		assert.NoError(t, err)
+		assert.NoError(t, o.Wait())
 
 		assert.DirExists(t, filepath.Join(testFolder, "dst", "working-dir"))
 		assert.DirExists(t, filepath.Join(testFolder, "dst", "cache-dir"))

@@ -118,6 +118,33 @@ func TestChannelConcurrentWorker(t *testing.T) {
 		}
 		assert.ElementsMatch(t, relatedImages, copiedImages.AllImages)
 	})
+	t.Run("Testing m2d Worker - ImageCopied is called for copied images only", func(t *testing.T) {
+		failing := relatedImages[2]
+		limited := relatedImages[5]
+		platforms := []v2alpha1.InstancePlatformFilter{{OS: "linux", Architecture: "arm64"}}
+		mirrorMock := new(MirrorMock)
+		mirrorMock.On("Run", mock.Anything, failing.Source, mock.Anything, mock.Anything, mock.Anything).Return(errcode.Error{Code: errcode.ErrorCodeUnauthorized, Message: "unauthorized"})
+		mirrorMock.On("Run", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		w := New(ChannelConcurrentWorker, log, tempDir, mirrorMock, uint(8), timestampStr, nil)
+
+		images := collectedImages
+		images.PlatformFilters = map[string][]v2alpha1.InstancePlatformFilter{limited.Origin: platforms}
+		opts := m2dopts
+		called := []v2alpha1.CopyImageSchema{}
+		opts.ImageCopied = func(img v2alpha1.CopyImageSchema, got []v2alpha1.InstancePlatformFilter) {
+			called = append(called, img)
+			if img.Origin == limited.Origin {
+				assert.Equal(t, platforms, got)
+			} else {
+				assert.Empty(t, got)
+			}
+		}
+		copiedImages, err := w.Worker(context.Background(), images, opts)
+		assert.Error(t, err)
+		assert.Len(t, called, len(relatedImages)-1)
+		assert.NotContains(t, called, failing)
+		assert.ElementsMatch(t, copiedImages.AllImages, called)
+	})
 	t.Run("Testing d2m Worker - no errors: should pass", func(t *testing.T) {
 		mirrorMock := new(MirrorMock)
 		mirrorMock.On("Run", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)

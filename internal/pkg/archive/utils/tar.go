@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // SanitizeArchivePath checks for filepath traversal attacks when extracting archives.
@@ -43,23 +44,34 @@ func WriteFile(filePath string, reader io.Reader, perm os.FileMode, size int64) 
 	if err != nil {
 		return fmt.Errorf("unable to create file %s: %w", filePath, err)
 	}
-	defer f.Close()
 
-	// copy contents in chunks to avoid gosec:G110 decompression bomb.
-	// https://stackoverflow.com/questions/67327323/g110-potential-dos-vulnerability-via-decompression-bomb-gosec
-	const maxChunkSize = 2048
-	for size > 0 {
-		n, err := io.CopyN(f, reader, maxChunkSize)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return fmt.Errorf("error copying file %s: %w", filePath, err)
-		}
-		size -= n
+	if err := copySize(f, reader, size); err != nil {
+		f.Close()
+		return fmt.Errorf("error copying file %s: %w", filePath, err)
 	}
-
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("error copying file %s: %w", filePath, err)
+	}
 	return nil
+}
+
+// copyBufferSize is large because archives hold gigabytes, mostly in large files.
+const copyBufferSize = 1024 * 1024
+
+var copyBuffers = sync.Pool{New: func() any { return new([copyBufferSize]byte) }}
+
+// Copy copies from r to w until EOF, with fewer system calls than io.Copy.
+func Copy(w io.Writer, r io.Reader) (int64, error) {
+	buf, _ := copyBuffers.Get().(*[copyBufferSize]byte)
+	defer copyBuffers.Put(buf)
+	// Hide other methods of w and r, for which io.CopyBuffer would not use the buffer.
+	return io.CopyBuffer(struct{ io.Writer }{w}, struct{ io.Reader }{r}, buf[:]) //nolint:wrapcheck // same errors as io.Copy
+}
+
+// copySize copies at most size bytes, which also avoids gosec:G110 decompression bombs.
+func copySize(w io.Writer, r io.Reader, size int64) error {
+	_, err := Copy(w, io.LimitReader(r, size))
+	return err
 }
 
 // FilterFn is a function used to filter which files to extract from an archive.

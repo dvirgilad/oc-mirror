@@ -28,7 +28,6 @@ import (
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/registry"
-	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -51,6 +50,7 @@ import (
 	"github.com/openshift/oc-mirror/v2/internal/pkg/helm"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/image"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/imagebuilder"
+	"github.com/openshift/oc-mirror/v2/internal/pkg/localstorage"
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/manifest"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/mirror"
@@ -660,6 +660,8 @@ func (o *ExecutorSchema) Run(cmd *cobra.Command, args []string) error {
 
 	startTime := time.Now()
 	go o.startLocalRegistry()
+	blobInfo := localstorage.OpenBlobInfoCache(o.LocalStorageDisk)
+	o.Opts.Global.BlobInfoCacheDir = blobInfo.Dir()
 
 	switch {
 	case o.Opts.IsMirrorToDisk():
@@ -671,6 +673,17 @@ func (o *ExecutorSchema) Run(cmd *cobra.Command, args []string) error {
 	}
 
 	o.stopLocalRegistry(cmd.Context())
+	if o.Opts.IsDiskToMirror() {
+		if waitErr := o.MirrorUnArchiver.Wait(); waitErr != nil {
+			err = errors.Join(err, waitErr)
+		}
+	}
+	if closeErr := blobInfo.Close(); closeErr != nil {
+		o.Log.Debug("%v", closeErr)
+	}
+	if flushErr := localstorage.Flush(); flushErr != nil {
+		err = errors.Join(err, fmt.Errorf("the local cache may be incomplete: %w", flushErr))
+	}
 
 	o.Log.Info("mirror time     : %v", time.Since(startTime))
 	o.Log.Info(emoji.WavingHandSign + " Goodbye, thank you for using oc-mirror")
@@ -697,7 +710,7 @@ storage:
     enabled: true
   cache:
     blobdescriptor: inmemory
-  filesystem:
+  ` + localstorage.DriverName + `:
     rootdirectory: {{ .LocalStorageDisk }}
 http:
   addr: {{ .LocalStorageHost }}:{{ .LocalStoragePort }}
@@ -946,7 +959,11 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 
 	// call the batch worker
 	// NOTE: we will check for batch errors at the end
-	copiedSchema, batchError := o.Batch.Worker(cmd.Context(), collectorSchema, *o.Opts)
+	copyOpts := *o.Opts
+	copyOpts.ImageCopied = func(img v2alpha1.CopyImageSchema, platforms []v2alpha1.InstancePlatformFilter) {
+		o.MirrorArchiver.AddImage(cmd.Context(), img, platforms)
+	}
+	copiedSchema, batchError := o.Batch.Worker(cmd.Context(), collectorSchema, copyOpts)
 
 	// OCPBUGS-45580: add the rebuilt catalog image to the collectorSchema so that
 	// it also gets added to the archive. When using the GCRCatalogBuilder implementation,
@@ -955,11 +972,14 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 	if _, ok := o.CatalogBuilder.(*imagebuilder.GCRCatalogBuilder); ok {
 		copiedSchema, err = addRebuiltCatalogs(copiedSchema)
 		if err != nil {
-			return err
+			return errors.Join(err, o.MirrorArchiver.Discard())
 		}
 	}
 
 	if batchError != nil {
+		if err := o.MirrorArchiver.Discard(); err != nil {
+			o.Log.Warn("unable to remove the unfinished archive: %v", err)
+		}
 		return batchError
 	}
 
@@ -974,7 +994,7 @@ func (o *ExecutorSchema) RunMirrorToDisk(cmd *cobra.Command, args []string) erro
 	// Written on every run: a reused workspace may hold an earlier record, and
 	// disk-to-mirror would then exclude images this run copied.
 	if err := skipped.WriteOperandPlatforms(o.Opts.Global.WorkingDir, copiedSchema.OperandPlatforms); err != nil {
-		return fmt.Errorf("unable to record skipped images: %w", err)
+		return errors.Join(fmt.Errorf("unable to record skipped images: %w", err), o.MirrorArchiver.Discard())
 	}
 	o.Log.Debug("recorded %d operand platform decisions", len(copiedSchema.OperandPlatforms))
 
