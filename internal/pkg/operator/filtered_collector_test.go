@@ -1073,6 +1073,10 @@ func (o MockHandler) getRelatedImagesFromCatalog(dc *declcfg.DeclarativeConfig, 
 	return relatedImages, nil
 }
 
+func (o MockHandler) GetDeclarativeConfigToFilter(ctx context.Context, filePath string, _ v2alpha1.Operator) (*declcfg.DeclarativeConfig, error) {
+	return o.GetDeclarativeConfig(ctx, filePath)
+}
+
 func (o MockHandler) GetDeclarativeConfig(_ context.Context, filePath string) (*declcfg.DeclarativeConfig, error) {
 	return &declcfg.DeclarativeConfig{
 		Packages: []declcfg.Package{

@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/vbauerster/mpb/v8"
 	"go.podman.io/image/v5/types"
@@ -51,8 +52,10 @@ func (o *FilterCollector) OperatorImageCollector(ctx context.Context) (v2alpha1.
 	// found during the preparation of the images.
 	allErrs := []error{}
 
+	collected := o.collectOperators(ctx)
+
 	p := mpb.New(mpb.PopCompletedMode(), mpb.ContainerOptional(mpb.WithOutput(io.Discard), !o.Opts.Global.IsTerminal))
-	for _, op := range o.Config.Mirror.Operators {
+	for i, op := range o.Config.Mirror.Operators {
 		// download the operator index image
 		o.Log.Debug(collectorPrefix+"copying operator image %s", op.Catalog)
 
@@ -74,8 +77,9 @@ func (o *FilterCollector) OperatorImageCollector(ctx context.Context) (v2alpha1.
 		// Use a fresh local map per catalog so we can read exactly which images this
 		// catalog contributed — needed to populate platform filters correctly when the
 		// same bundle appears in multiple catalogs with different platform requirements.
-		localRelatedImages := make(map[string][]v2alpha1.RelatedImage)
-		result, err := o.collectOperator(ctx, op, localRelatedImages, copyImageSchemaMap)
+		<-collected[i].done
+		localRelatedImages, result, err := collected[i].relatedImages, collected[i].result, collected[i].err
+		mergeCopyImageSchemaMap(copyImageSchemaMap, collected[i].schemaMap)
 		if err != nil {
 			spinner.Abort(true)
 			spinner.Wait()
@@ -150,6 +154,80 @@ func (o *FilterCollector) OperatorImageCollector(ctx context.Context) (v2alpha1.
 
 	return collectorSchema, errors.Join(allErrs...)
 }
+
+// maxParallelCatalogs is how many catalogs are collected at the same time.
+const maxParallelCatalogs = 4
+
+// collectedOperator is the outcome of collectOperator, to be read once done is closed.
+type collectedOperator struct {
+	done          chan struct{}
+	relatedImages map[string][]v2alpha1.RelatedImage
+	schemaMap     *v2alpha1.CopyImageSchemaMap
+	result        v2alpha1.CatalogFilterResult
+	err           error
+}
+
+// collectOperators starts to collect all catalogs. Most of the time goes into downloading them.
+func (o *FilterCollector) collectOperators(ctx context.Context) []*collectedOperator {
+	collected := make([]*collectedOperator, len(o.Config.Mirror.Operators))
+	slots := make(chan struct{}, maxParallelCatalogs)
+	// Entries for the same catalog use the same directories, so they wait for each other.
+	previous := map[string]chan struct{}{}
+	for i, op := range o.Config.Mirror.Operators {
+		c := &collectedOperator{
+			done:          make(chan struct{}),
+			relatedImages: make(map[string][]v2alpha1.RelatedImage),
+			schemaMap: &v2alpha1.CopyImageSchemaMap{
+				OperatorsByImage: make(map[string]map[string]struct{}),
+				BundlesByImage:   make(map[string]map[string]string),
+			},
+		}
+		collected[i] = c
+		name := catalogComponentName(op.Catalog)
+		before := previous[name]
+		previous[name] = c.done
+		go func() {
+			defer close(c.done)
+			if before != nil {
+				<-before
+			}
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			c.result, c.err = o.collectOperator(ctx, op, c.relatedImages, c.schemaMap)
+		}()
+	}
+	return collected
+}
+
+// catalogComponentName returns the name of the catalog's directory in the working-dir.
+func catalogComponentName(catalog string) string {
+	imgSpec, err := image.ParseRef(catalog)
+	if err != nil {
+		return catalog
+	}
+	return imgSpec.ComponentName()
+}
+
+func mergeCopyImageSchemaMap(dst, src *v2alpha1.CopyImageSchemaMap) {
+	for img, operators := range src.OperatorsByImage {
+		if dst.OperatorsByImage[img] == nil {
+			dst.OperatorsByImage[img] = operators
+			continue
+		}
+		maps.Copy(dst.OperatorsByImage[img], operators)
+	}
+	for img, bundles := range src.BundlesByImage {
+		if dst.BundlesByImage[img] == nil {
+			dst.BundlesByImage[img] = bundles
+			continue
+		}
+		maps.Copy(dst.BundlesByImage[img], bundles)
+	}
+}
+
+// loadCatalog keeps only one catalog at a time from being decoded, because that already uses
+// all processors and takes a multiple of the catalog's size in memory.
+var loadCatalog sync.Mutex
 
 func isFullCatalog(catalog v2alpha1.Operator) bool {
 	return len(catalog.IncludeConfig.Packages) == 0 && catalog.Full
@@ -416,7 +494,9 @@ func (o FilterCollector) filterOperator(ctx context.Context, op v2alpha1.Operato
 		return v2alpha1.CatalogFilterResult{}, err
 	}
 
-	originalDC, err := o.ctlgHandler.GetDeclarativeConfig(ctx, dcPath)
+	loadCatalog.Lock()
+	defer loadCatalog.Unlock()
+	originalDC, err := o.ctlgHandler.GetDeclarativeConfigToFilter(ctx, dcPath, op)
 	if err != nil {
 		return v2alpha1.CatalogFilterResult{}, err
 	}

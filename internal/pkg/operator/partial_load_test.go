@@ -12,6 +12,8 @@ import (
 	"github.com/operator-framework/operator-registry/alpha/declcfg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 )
 
 const fooFBC = `{"schema":"olm.package","name":"foo","defaultChannel":"stable"}
@@ -182,4 +184,56 @@ func assertSameContent(t *testing.T, want, got *declcfg.DeclarativeConfig) {
 		return n
 	}
 	assert.Equal(t, names(want), names(got))
+}
+
+func TestFilterAfterPartialLoadMatchesFullLoad(t *testing.T) {
+	fsys := testCatalogFS()
+	fsys["global/catalog.json"] = &fstest.MapFile{Data: []byte(`{"schema":"example.global","name":"without-package","value":1}`)}
+	fsys["global/catalog.yaml"] = &fstest.MapFile{Data: []byte("---\nschema: example.global\nname: yaml-without-package\n")}
+	fsys["foo/extra.json"] = &fstest.MapFile{Data: []byte(`{"schema":"example.extra","package":"foo","name":"foo-extra"}`)}
+	fsys["zzz/catalog.json"] = &fstest.MapFile{Data: []byte(`{"schema":"olm.package","name":"zzz","defaultChannel":"a"}
+{"schema":"example.extra","package":"zzz","name":"zzz-extra"}`)}
+
+	catalogOf := func(dc *declcfg.DeclarativeConfig) string {
+		slices.SortFunc(dc.Others, func(a, b declcfg.Meta) int { return strings.Compare(a.Name, b.Name) })
+		var buf strings.Builder
+		require.NoError(t, declcfg.WriteJSON(*dc, &buf))
+		return buf.String()
+	}
+	include := func(name string) v2alpha1.IncludePackage {
+		return v2alpha1.IncludePackage{Name: name}
+	}
+	ranged := include("foo")
+	ranged.MinVersion = "1.0.0"
+	channel := include("foo")
+	channel.Channels = []v2alpha1.IncludeChannel{{Name: "stable"}}
+	for name, op := range map[string]v2alpha1.Operator{
+		"heads":         {IncludeConfig: v2alpha1.IncludeConfig{Packages: []v2alpha1.IncludePackage{include("foo")}}},
+		"full":          {Full: true, IncludeConfig: v2alpha1.IncludeConfig{Packages: []v2alpha1.IncludePackage{include("foo"), include("bar")}}},
+		"version range": {IncludeConfig: v2alpha1.IncludeConfig{Packages: []v2alpha1.IncludePackage{ranged}}},
+		"channel":       {IncludeConfig: v2alpha1.IncludeConfig{Packages: []v2alpha1.IncludePackage{channel}}},
+		"unknown":       {IncludeConfig: v2alpha1.IncludeConfig{Packages: []v2alpha1.IncludePackage{include("missing")}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			full, err := declcfg.LoadFS(t.Context(), fsys)
+			require.NoError(t, err)
+			want, err := filterCatalog(t.Context(), *full, op)
+			require.NoError(t, err)
+
+			packages := make([]string, 0, len(op.Packages))
+			for _, pkg := range op.Packages {
+				packages = append(packages, pkg.Name)
+			}
+			partial, err := loadPackagesForFilter(t.Context(), fsys, packages)
+			require.NoError(t, err)
+			got, err := filterCatalog(t.Context(), *partial, op)
+			require.NoError(t, err)
+
+			assert.Equal(t, catalogOf(want), catalogOf(got))
+			assert.Contains(t, catalogOf(got), "yaml-without-package")
+			for _, pkg := range partial.Packages {
+				assert.NotEqual(t, "zzz", pkg.Name, "unrelated package was decoded")
+			}
+		})
+	}
 }
